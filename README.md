@@ -7,6 +7,15 @@
 3. srt字幕文件
 4. txt文本文件
 
+#### Rust + GPUI 版本
+仓库根目录是使用 Rust + GPUI（gpuicn 组件库）移植的桌面版本，原 WPF 版本保留在 `AITranslator/` 目录中。
+
+- 环境：nightly Rust（`rust-toolchain.toml` 已固定工具链）与 Windows MSVC 构建工具。
+- 构建运行：在仓库根目录执行 `cargo run --release`（调试构建使用 `cargo run`）。
+- 数据目录：首次运行会在可执行文件所在目录释放内置的 `模板/` 与 `加载器/` 配置，任务数据保存在 `翻译数据/`，基础配置保存在 `Config.json`；可用环境变量 `AI_TRANSLATOR_HOME` 指定其他数据目录。
+- 本地模型：通过 `llama-server` 子进程运行 GGUF 模型，请将 `llama-server(.exe)` 放入可执行文件目录或加入 `PATH`，然后在「模型与接口」页选择模型并加载；也可以切换到 OpenAI 兼容接口连接已有服务。
+- 与 WPF 原版的差异：不执行 C# 脚本（内置解析随附的清理与校验规则），不包含邮件通知与自动更新检查。
+
 #### 使用说明
 1.  打开此软件
 2.  使用内置加载器加载GGUF模型 Or 设置好OpenAI接口参数

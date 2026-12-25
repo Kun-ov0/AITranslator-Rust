@@ -363,3 +363,12 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 /LLamaSelect/Vulkan
+
+# Rust 构建产物与运行时数据
+/target/
+/Release/
+/翻译数据/
+/Config.json
+/llama-server.log
+/模板/
+/加载器/

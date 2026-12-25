@@ -1,0 +1,419 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ai_translator::engine::{Engine, EngineEvent, TaskJob, TaskOutcome};
+use ai_translator::model::{
+    CommunicatorConfig, CommunicatorType, DefaultTemplateConfig, GenerateFileType, TaskConfig,
+    TaskState, TranslateParams, TranslateType,
+};
+use ai_translator::paths::AppPaths;
+use ai_translator::persist::{StrMap, save_json};
+
+/// 极简 OpenAI 兼容 mock 服务，用于验证完整翻译流水线。
+struct MockServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = handle_connection(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, stop }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buffer = Vec::new();
+    let mut temp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut temp)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&temp[..n]);
+        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    while buffer.len() < header_end + content_length {
+        let n = stream.read(&mut temp)?;
+        if n == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&temp[..n]);
+    }
+    let body = String::from_utf8_lossy(&buffer[header_end..header_end + content_length.min(buffer.len() - header_end)]);
+    let content = translate_request(&body);
+    let payload = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"completion_tokens": 8}
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}
+
+fn translate_request(body: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let messages = value["messages"].as_array().cloned().unwrap_or_default();
+    let user_content = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let input = user_content
+        .rsplit_once('：')
+        .map(|(_, rest)| rest)
+        .unwrap_or(&user_content)
+        .trim_start_matches('\n');
+    input
+        .split('\n')
+        .map(translate_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn translate_line(line: &str) -> String {
+    if line.contains("こんにちは") {
+        "你好".to_string()
+    } else if line.contains("さようなら") {
+        "再见".to_string()
+    } else if line.contains("ありがとう") {
+        "谢谢".to_string()
+    } else if line.contains("Hello") {
+        "你好世界".to_string()
+    } else {
+        "译文".to_string()
+    }
+}
+
+fn make_base() -> AppPaths {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ai-translator-test-{}-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0),
+        TEST_SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let paths = AppPaths::new(dir);
+    paths.ensure_layout().expect("extract embedded templates");
+    paths
+}
+
+fn write_test_template(paths: &AppPaths, name: &str, clean: &str, verify: &str, prompt: &str) {
+    let mut cfg = DefaultTemplateConfig::ui_default();
+    cfg.template_dic = Some("日文→中文".to_string());
+    cfg.prompt_template = Some(prompt.to_string());
+    cfg.replace_template = Some("空".to_string());
+    cfg.clean_template = Some(clean.to_string());
+    cfg.verification_template = Some(verify.to_string());
+    cfg.history_count = 1;
+    cfg.params_mult = TranslateParams {
+        max_tokens: 512,
+        temperature: 0.2,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
+        top_p: 0.9,
+        stops: vec!["<|im_end|>".to_string()],
+    };
+    cfg.params_single = cfg.params_mult.clone();
+    cfg.params_retry = cfg.params_mult.clone();
+    save_json(&paths.template_config_file(name), &cfg).unwrap();
+}
+
+fn wait_for_finish(rx: &async_channel::Receiver<EngineEvent>, dic: &str) -> (TaskOutcome, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut logs = Vec::new();
+    loop {
+        if Instant::now() > deadline {
+            panic!("等待任务完成超时，日志：\n{}", logs.join("\n"));
+        }
+        match rx.try_recv() {
+            Ok(EngineEvent::Log(line)) => logs.push(line),
+            Ok(EngineEvent::TaskFinished { dic: d, outcome }) if d == dic => {
+                return (outcome, logs);
+            }
+            Ok(_) => {}
+            Err(async_channel::TryRecvError::Empty) => thread::sleep(Duration::from_millis(20)),
+            Err(async_channel::TryRecvError::Closed) => panic!("事件通道已关闭"),
+        }
+    }
+}
+
+fn communicator(server: &MockServer) -> CommunicatorConfig {
+    CommunicatorConfig {
+        communicator_type: CommunicatorType::OpenAI,
+        server_url: server.base_url(),
+        api_key: "test-key".to_string(),
+        model: "mock-model".to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn kv_pipeline_cleans_translates_and_merges() {
+    let paths = make_base();
+    write_test_template(&paths, "测试模板", "默认", "文本", "其他");
+    let server = MockServer::start();
+
+    let dic = "kvtask";
+    let task_dir = paths.task_dir(dic);
+    fs::create_dir_all(&task_dir).unwrap();
+
+    let mut source = StrMap::new();
+    source.insert("こんにちは".to_string(), "こんにちは".to_string());
+    source.insert("さようなら".to_string(), "さようなら".to_string());
+    source.insert("12345".to_string(), "12345".to_string());
+    source.insert("hello".to_string(), "hello".to_string());
+    save_json(
+        &paths.data_file(dic, TranslateType::Kv, GenerateFileType::Source),
+        &source,
+    )
+    .unwrap();
+
+    let task_config = TaskConfig {
+        file_name: "input.json".to_string(),
+        template_config: Some("测试模板".to_string()),
+        translate_type: TranslateType::Kv,
+        progress: 0.0,
+        replaces: Default::default(),
+        state: TaskState::Pause,
+    };
+    save_json(&task_dir.join("配置文件.json"), &task_config).unwrap();
+
+    let bundle = ai_translator::engine::load_template_bundle(&paths, "测试模板").unwrap();
+    let mut replaces = bundle.replaces.clone();
+    for (k, v) in &task_config.replaces {
+        replaces.insert(k.clone(), v.clone());
+    }
+    let job = TaskJob {
+        dic_name: dic.to_string(),
+        file_name: "input.json".to_string(),
+        translate_type: TranslateType::Kv,
+        template: bundle.config,
+        replaces,
+        example: bundle.example,
+        clean_rule: bundle.clean_rule,
+        verification_rule: bundle.verification_rule,
+        communicator: communicator(&server),
+        translate_failed_again: false,
+        translate_failed_times: 0,
+    };
+
+    let (tx, rx) = async_channel::unbounded();
+    let engine = Engine::new(paths.clone(), tx);
+    engine.start_task(job);
+    let (outcome, logs) = wait_for_finish(&rx, dic);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+
+    // 清理规则（默认）应过滤纯数字与纯英文，只保留日文
+    let cleaned: StrMap = ai_translator::persist::load_json(
+        &paths.data_file(dic, TranslateType::Kv, GenerateFileType::Cleaned),
+    )
+    .unwrap();
+    assert_eq!(cleaned.len(), 2);
+    assert!(cleaned.contains_key("こんにちは"));
+    assert!(cleaned.contains_key("さようなら"));
+
+    let successful: StrMap = ai_translator::persist::load_json(
+        &paths.data_file(dic, TranslateType::Kv, GenerateFileType::Successful),
+    )
+    .unwrap();
+    assert_eq!(successful.get("こんにちは").map(String::as_str), Some("你好"));
+    assert_eq!(successful.get("さようなら").map(String::as_str), Some("再见"));
+
+    let merged: StrMap = ai_translator::persist::load_json(&paths.merged_file(dic, "input.json")).unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged.get("こんにちは").map(String::as_str), Some("你好"));
+    assert_eq!(merged.get("さようなら").map(String::as_str), Some("再见"));
+
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn shipped_templates_load_and_rules_parse() {
+    let paths = make_base();
+
+    // 所有随附模板配置都应能加载，且规则脚本能被原生解析。
+    for name in [
+        "文本 日→中 ChatML",
+        "游戏 日→中 ChatML",
+        "字幕 日→中 ChatML",
+        "文本 英→中 ChatML",
+        "游戏 英→中 ChatML",
+        "字幕 英→中 ChatML",
+    ] {
+        let bundle = ai_translator::engine::load_template_bundle(&paths, name)
+            .unwrap_or_else(|e| panic!("加载模板[{name}]失败: {e}"));
+        assert!(!bundle.example.is_empty(), "模板[{name}]提示词为空");
+    }
+
+    let clean_default = ai_translator::rules::CleanRule::load(
+        &paths.template_file("日文→中文", ai_translator::model::TemplateType::Clean, "默认"),
+    )
+    .unwrap();
+    let kept = clean_default.keep(&[
+        "こんにちは".to_string(),
+        "12345".to_string(),
+        "hello".to_string(),
+        "ＡＢＣ".to_string(),
+    ]);
+    assert_eq!(kept, vec!["こんにちは".to_string()]);
+
+    let clean_game = ai_translator::rules::CleanRule::load(
+        &paths.template_file("日文→中文", ai_translator::model::TemplateType::Clean, "游戏"),
+    )
+    .unwrap();
+    let kept = clean_game.keep(&["こんにちは".to_string(), "12345".to_string()]);
+    assert!(kept.contains(&"こんにちは".to_string()));
+    assert!(!kept.contains(&"12345".to_string()));
+
+    let verify_game = ai_translator::rules::VerificationRule::load(
+        &paths.template_file(
+            "日文→中文",
+            ai_translator::model::TemplateType::Verification,
+            "游戏",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_game,
+        ai_translator::rules::VerificationRule::Game { japanese: true }
+    );
+    assert!(verify_game.check("こんにちは", "你好").is_ok());
+    assert!(verify_game.check("こんにちは", "こんにちは").is_err());
+
+    let verify_text = ai_translator::rules::VerificationRule::load(
+        &paths.template_file(
+            "日文→中文",
+            ai_translator::model::TemplateType::Verification,
+            "文本",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_text,
+        ai_translator::rules::VerificationRule::TextLength { max_extra: 100 }
+    );
+
+    let verify_subtitle = ai_translator::rules::VerificationRule::load(
+        &paths.template_file(
+            "日文→中文",
+            ai_translator::model::TemplateType::Verification,
+            "字幕",
+        ),
+    )
+    .unwrap();
+    assert_eq!(verify_subtitle, ai_translator::rules::VerificationRule::Subtitle);
+
+    let verify_none = ai_translator::rules::VerificationRule::load(
+        &paths.template_file(
+            "日文→中文",
+            ai_translator::model::TemplateType::Verification,
+            "不校验",
+        ),
+    )
+    .unwrap();
+    assert_eq!(verify_none, ai_translator::rules::VerificationRule::None);
+
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn txt_pipeline_translates_and_merges() {
+    let paths = make_base();
+    write_test_template(&paths, "测试模板", "不清理", "文本", "其他");
+    let server = MockServer::start();
+
+    let dic = "txttask";
+    let task_dir = paths.task_dir(dic);
+    fs::create_dir_all(&task_dir).unwrap();
+    let source = vec![
+        "こんにちは".to_string(),
+        "ありがとう".to_string(),
+        "Hello".to_string(),
+    ];
+    ai_translator::persist::save_txt(
+        &paths.data_file(dic, TranslateType::Txt, GenerateFileType::Source),
+        &source,
+    )
+    .unwrap();
+
+    let bundle = ai_translator::engine::load_template_bundle(&paths, "测试模板").unwrap();
+    let job = TaskJob {
+        dic_name: dic.to_string(),
+        file_name: "story.txt".to_string(),
+        translate_type: TranslateType::Txt,
+        template: bundle.config,
+        replaces: bundle.replaces,
+        example: bundle.example,
+        clean_rule: bundle.clean_rule,
+        verification_rule: bundle.verification_rule,
+        communicator: communicator(&server),
+        translate_failed_again: false,
+        translate_failed_times: 0,
+    };
+    let (tx, rx) = async_channel::unbounded();
+    let engine = Engine::new(paths.clone(), tx);
+    engine.start_task(job);
+    let (outcome, logs) = wait_for_finish(&rx, dic);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+
+    let merged = ai_translator::persist::load_txt(&paths.merged_file(dic, "story.txt")).unwrap();
+    assert_eq!(merged, vec!["你好".to_string(), "谢谢".to_string(), "你好世界".to_string()]);
+    let _ = fs::remove_dir_all(paths.base());
+}

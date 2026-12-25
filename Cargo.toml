@@ -1,0 +1,28 @@
+[package]
+name = "ai-translator"
+version = "2.2.3"
+edition = "2024"
+description = "AITranslator 的 Rust + GPUI 移植版本"
+
+[dependencies]
+gpuicn = "=0.13.25"
+gpui-kit = "=0.10.0"
+gpui-icons = "=0.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_repr = "0.1"
+indexmap = { version = "2", features = ["serde"] }
+anyhow = "1"
+csv = "1"
+encoding_rs = "0.8"
+unicode-normalization = "0.1"
+regex = "1"
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+async-channel = "2"
+rfd = "0.15"
+include_dir = "0.7"
+chrono = "0.4"
+
+[profile.dev]
+debug = "line-tables-only"
