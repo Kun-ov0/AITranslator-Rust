@@ -1,8 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,23 +15,55 @@ use ai_translator::paths::AppPaths;
 use ai_translator::persist::{StrMap, save_json};
 
 /// 极简 OpenAI 兼容 mock 服务，用于验证完整翻译流水线。
+/// 每个连接在独立线程处理，可模拟延迟并统计最大并发请求数。
 struct MockServer {
     port: u16,
     stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<String>>>,
+    max_in_flight: Arc<AtomicUsize>,
 }
 
 impl MockServer {
     fn start() -> Self {
+        Self::start_with(Duration::ZERO)
+    }
+
+    fn start_with(delay: Duration) -> Self {
+        Self::start_with_options(delay, 0)
+    }
+
+    fn start_with_options(delay: Duration, fail_first: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_thread = requests.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_thread = in_flight.clone();
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight_thread = max_in_flight.clone();
+        let fail_first = Arc::new(AtomicUsize::new(fail_first));
+        let fail_first_thread = fail_first.clone();
         thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = handle_connection(stream);
+                        let requests = requests_thread.clone();
+                        let in_flight = in_flight_thread.clone();
+                        let max_in_flight = max_in_flight_thread.clone();
+                        let fail_first = fail_first_thread.clone();
+                        thread::spawn(move || {
+                            let _ = handle_connection(
+                                stream,
+                                &requests,
+                                delay,
+                                &in_flight,
+                                &max_in_flight,
+                                &fail_first,
+                            );
+                        });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -40,11 +72,24 @@ impl MockServer {
                 }
             }
         });
-        Self { port, stop }
+        Self {
+            port,
+            stop,
+            requests,
+            max_in_flight,
+        }
     }
 
     fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -54,7 +99,27 @@ impl Drop for MockServer {
     }
 }
 
-fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    requests: &Arc<Mutex<Vec<String>>>,
+    delay: Duration,
+    in_flight: &Arc<AtomicUsize>,
+    max_in_flight: &Arc<AtomicUsize>,
+    fail_first: &Arc<AtomicUsize>,
+) -> std::io::Result<()> {
+    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    max_in_flight.fetch_max(current, Ordering::SeqCst);
+    let result = handle_connection_inner(stream, requests, delay, fail_first);
+    in_flight.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+fn handle_connection_inner(
+    mut stream: TcpStream,
+    requests: &Arc<Mutex<Vec<String>>>,
+    delay: Duration,
+    fail_first: &Arc<AtomicUsize>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buffer = Vec::new();
     let mut temp = [0u8; 4096];
@@ -88,6 +153,23 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
         buffer.extend_from_slice(&temp[..n]);
     }
     let body = String::from_utf8_lossy(&buffer[header_end..header_end + content_length.min(buffer.len() - header_end)]);
+    requests.lock().unwrap().push(body.to_string());
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    let should_fail = fail_first
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok();
+    if should_fail {
+        let payload = r#"{"error":{"message":"server error"}}"#;
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(response.as_bytes())?;
+        return stream.flush();
+    }
     let content = translate_request(&body);
     let payload = serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": content}}],
@@ -252,6 +334,8 @@ fn kv_pipeline_cleans_translates_and_merges() {
         communicator: communicator(&server),
         translate_failed_again: false,
         translate_failed_times: 0,
+        disable_thinking: false,
+        max_workers: 4,
     };
 
     let (tx, rx) = async_channel::unbounded();
@@ -406,6 +490,8 @@ fn txt_pipeline_translates_and_merges() {
         communicator: communicator(&server),
         translate_failed_again: false,
         translate_failed_times: 0,
+        disable_thinking: false,
+        max_workers: 4,
     };
     let (tx, rx) = async_channel::unbounded();
     let engine = Engine::new(paths.clone(), tx);
@@ -415,5 +501,151 @@ fn txt_pipeline_translates_and_merges() {
 
     let merged = ai_translator::persist::load_txt(&paths.merged_file(dic, "story.txt")).unwrap();
     assert_eq!(merged, vec!["你好".to_string(), "谢谢".to_string(), "你好世界".to_string()]);
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+fn run_txt_task(
+    paths: &AppPaths,
+    server: &MockServer,
+    dic: &str,
+    extended_params: &str,
+    disable_thinking: bool,
+) -> (TaskOutcome, Vec<String>) {
+    write_test_template(paths, "测试模板", "不清理", "文本", "其他");
+    let task_dir = paths.task_dir(dic);
+    fs::create_dir_all(&task_dir).unwrap();
+    let source = vec!["こんにちは".to_string()];
+    ai_translator::persist::save_txt(
+        &paths.data_file(dic, TranslateType::Txt, GenerateFileType::Source),
+        &source,
+    )
+    .unwrap();
+    let bundle = ai_translator::engine::load_template_bundle(paths, "测试模板").unwrap();
+    let mut comm = communicator(server);
+    comm.extended_params = extended_params.to_string();
+    let job = TaskJob {
+        dic_name: dic.to_string(),
+        file_name: "story.txt".to_string(),
+        translate_type: TranslateType::Txt,
+        template: bundle.config,
+        replaces: bundle.replaces,
+        example: bundle.example,
+        clean_rule: bundle.clean_rule,
+        verification_rule: bundle.verification_rule,
+        communicator: comm,
+        translate_failed_again: false,
+        translate_failed_times: 0,
+        disable_thinking,
+        max_workers: 4,
+    };
+    let (tx, rx) = async_channel::unbounded();
+    let engine = Engine::new(paths.clone(), tx);
+    engine.start_task(job);
+    wait_for_finish(&rx, dic)
+}
+
+#[test]
+fn disable_thinking_injects_flags_and_merges_extended_params() {
+    // 开启开关：注入 enable_thinking=false，并保留扩展参数里已有的 chat_template_kwargs 键
+    let paths = make_base();
+    let server = MockServer::start();
+    let (outcome, logs) = run_txt_task(
+        &paths,
+        &server,
+        "thinkoff",
+        r#","top_k": 20, "chat_template_kwargs": {"foo": true}"#,
+        true,
+    );
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    for raw in requests {
+        let body: serde_json::Value = serde_json::from_str(&raw).expect("请求体应为合法 JSON");
+        assert_eq!(body["enable_thinking"], serde_json::json!(false));
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false)
+        );
+        assert_eq!(body["chat_template_kwargs"]["foo"], serde_json::json!(true));
+        assert_eq!(body["top_k"], serde_json::json!(20));
+    }
+    let _ = fs::remove_dir_all(paths.base());
+
+    // 关闭开关：请求体不含思考相关字段，扩展参数仍然生效
+    let paths = make_base();
+    let server = MockServer::start();
+    let (outcome, logs) = run_txt_task(&paths, &server, "thinkon", r#""top_k": 20"#, false);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    for raw in requests {
+        let body: serde_json::Value = serde_json::from_str(&raw).expect("请求体应为合法 JSON");
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert_eq!(body["top_k"], serde_json::json!(20));
+    }
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn concurrent_pool_translates_jobs_in_parallel() {
+    let paths = make_base();
+    write_test_template(&paths, "测试模板", "不清理", "文本", "其他");
+    // 每个请求延迟 120ms，便于观察并发重叠
+    let server = MockServer::start_with(Duration::from_millis(120));
+
+    let dic = "concurrent";
+    let task_dir = paths.task_dir(dic);
+    fs::create_dir_all(&task_dir).unwrap();
+    // 每行超过 200 字符，TXT 分组会拆成 4 个独立任务
+    let long = "こんにちは".repeat(60);
+    let source = vec![long.clone(), long.clone(), long.clone(), long];
+    ai_translator::persist::save_txt(
+        &paths.data_file(dic, TranslateType::Txt, GenerateFileType::Source),
+        &source,
+    )
+    .unwrap();
+    let bundle = ai_translator::engine::load_template_bundle(&paths, "测试模板").unwrap();
+    let job = TaskJob {
+        dic_name: dic.to_string(),
+        file_name: "story.txt".to_string(),
+        translate_type: TranslateType::Txt,
+        template: bundle.config,
+        replaces: bundle.replaces,
+        example: bundle.example,
+        clean_rule: bundle.clean_rule,
+        verification_rule: bundle.verification_rule,
+        communicator: communicator(&server),
+        translate_failed_again: false,
+        translate_failed_times: 0,
+        disable_thinking: false,
+        max_workers: 4,
+    };
+    let (tx, rx) = async_channel::unbounded();
+    let engine = Engine::new(paths.clone(), tx);
+    engine.start_task(job);
+    let (outcome, logs) = wait_for_finish(&rx, dic);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+
+    let peak = server.max_in_flight();
+    assert!(peak >= 2, "应至少有两个请求并发执行，实际最大并发={peak}");
+    assert!(peak <= 4, "并发数不应超过设置的 4，实际最大并发={peak}");
+
+    let merged = ai_translator::persist::load_txt(&paths.merged_file(dic, "story.txt")).unwrap();
+    assert_eq!(merged, vec!["你好".to_string(); 4]);
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn transient_server_error_is_retried() {
+    let paths = make_base();
+    let server = MockServer::start_with_options(Duration::ZERO, 1);
+    let (outcome, logs) = run_txt_task(&paths, &server, "retryonce", "", false);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "首次 500 后应自动重试并成功"
+    );
     let _ = fs::remove_dir_all(paths.base());
 }

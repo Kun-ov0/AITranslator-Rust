@@ -139,6 +139,16 @@ impl TranslateData {
         }
     }
 
+    /// 清理后的总条目数（用于并发进度日志）。
+    pub fn total_count(&self) -> usize {
+        match self {
+            Self::Kv(d) => d.cleaned.as_ref().map(|m| m.len()).unwrap_or(0),
+            Self::Tpp(d) => d.cleaned.as_ref().map(|m| m.len()).unwrap_or(0),
+            Self::Srt(d) => d.cleaned.as_ref().map(|m| m.len()).unwrap_or(0),
+            Self::Txt(d) => d.cleaned.as_ref().map(|m| m.len()).unwrap_or(0),
+        }
+    }
+
     pub fn get_progress(&self) -> f64 {
         let (cleaned_len, done) = match self {
             Self::Kv(d) => (d.cleaned.as_ref().map(|m| m.len()), d.successful.len() + d.failed.len()),

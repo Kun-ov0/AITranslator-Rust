@@ -76,6 +76,35 @@ impl AppRoot {
                         .flex()
                         .flex_col()
                         .gap(theme.space(1.))
+                        .child("关闭大模型思考模式")
+                        .child(
+                            div()
+                                .text_size(theme.typography.xs.size)
+                                .text_color(theme.colors.muted_foreground)
+                                .child("翻译请求附带 enable_thinking=false（含 chat_template_kwargs），适用于 Qwen3 等支持关闭思考的模型"),
+                        ),
+                )
+                .child(
+                    Switch::new("settings.disable_thinking")
+                        .aria_label("关闭大模型思考模式")
+                        .checked(self.settings_form.disable_thinking)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.settings_form.disable_thinking = *checked;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme.space(4.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(1.))
                         .child("自动重翻失败部分")
                         .child(
                             div()
@@ -112,6 +141,26 @@ impl AppRoot {
                         .text_size(theme.typography.xs.size)
                         .text_color(theme.colors.muted_foreground)
                         .child("范围 0 - 20"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme.space(4.))
+                .child(
+                    div()
+                        .w(theme.space(40.))
+                        .flex_shrink_0()
+                        .text_color(theme.colors.muted_foreground)
+                        .child("并发数"),
+                )
+                .child(div().w(theme.space(24.)).child(Input::new(&self.settings_workers)))
+                .child(
+                    div()
+                        .text_size(theme.typography.xs.size)
+                        .text_color(theme.colors.muted_foreground)
+                        .child("范围 1 - 64；OpenAI 兼容接口建议 4，本地模型建议 1"),
                 ),
         )
         .child(

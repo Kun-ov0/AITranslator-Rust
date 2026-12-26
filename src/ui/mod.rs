@@ -180,6 +180,7 @@ pub struct AppRoot {
 
     pub settings_form: SettingsConfig,
     pub settings_failed_times: Entity<InputState>,
+    pub settings_workers: Entity<InputState>,
     pub settings_select_mtool: Entity<SelectState>,
     pub settings_select_tpp: Entity<SelectState>,
     pub settings_select_srt: Entity<SelectState>,
@@ -312,6 +313,11 @@ impl AppRoot {
             InputState::new(window, cx)
                 .placeholder("0 - 20")
                 .default_value(settings_form.translate_failed_times.max(0).to_string())
+        });
+        let settings_workers = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1 - 64")
+                .default_value(settings_form.max_workers.clamp(1, 64).to_string())
         });
         let settings_select_mtool = make_select(
             &template_configs,
@@ -510,6 +516,7 @@ impl AppRoot {
             template_more_menu,
             settings_form,
             settings_failed_times,
+            settings_workers,
             settings_select_mtool,
             settings_select_tpp,
             settings_select_srt,
@@ -943,6 +950,9 @@ impl AppRoot {
         if let Ok(v) = self.settings_failed_times.read(cx).value().trim().parse::<i32>() {
             self.settings_form.translate_failed_times = v.clamp(0, 20);
         }
+        if let Ok(v) = self.settings_workers.read(cx).value().trim().parse::<i32>() {
+            self.settings_form.max_workers = v.clamp(1, 64);
+        }
     }
 
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -1181,6 +1191,8 @@ impl AppRoot {
                     communicator: self.comm_form.clone(),
                     translate_failed_again: self.settings_form.translate_failed_again,
                     translate_failed_times: self.settings_form.translate_failed_times,
+                    disable_thinking: self.settings_form.disable_thinking,
+                    max_workers: self.settings_form.max_workers.clamp(1, 64) as usize,
                 };
                 self.active_task = Some(dic.to_string());
                 self.tasks[idx].config.state = TaskState::Translating;
@@ -1618,6 +1630,7 @@ impl AppRoot {
             user_prompt: self.manual_user_prompt.clone(),
             params: self.manual_params.clone(),
             communicator: self.comm_form.clone(),
+            disable_thinking: self.settings_form.disable_thinking,
         });
         cx.notify();
     }

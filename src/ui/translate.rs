@@ -286,7 +286,7 @@ impl AppRoot {
                 div()
                     .text_size(theme.typography.xs.size)
                     .text_color(theme.colors.muted_foreground)
-                    .child(format!("{:.2} Tokens/s", task.speed)),
+                    .child(format!("{:.1} 条/秒", task.speed)),
             );
         }
 

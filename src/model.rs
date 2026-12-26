@@ -391,6 +391,9 @@ pub struct SettingsConfig {
     pub translate_failed_again: bool,
     pub translate_failed_times: i32,
     pub auto_shutdown: bool,
+    pub disable_thinking: bool,
+    /// 并发翻译线程数（对应参考项目的 max_workers，范围 1 - 64）。
+    pub max_workers: i32,
 }
 
 impl Default for SettingsConfig {
@@ -409,6 +412,8 @@ impl Default for SettingsConfig {
             translate_failed_again: false,
             translate_failed_times: 3,
             auto_shutdown: false,
+            disable_thinking: false,
+            max_workers: 4,
         }
     }
 }
