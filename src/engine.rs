@@ -1296,6 +1296,8 @@ impl TaskRunner {
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut finished_jobs = 0usize;
         let started = Instant::now();
+        // 实时速度样本：(完成时刻, 该批条目数)，只保留最近 SPEED_WINDOW 内的记录。
+        let mut speed_samples: VecDeque<(Instant, usize)> = VecDeque::new();
         loop {
             tokio::select! {
                 biased;
@@ -1312,6 +1314,16 @@ impl TaskRunner {
                                 self.apply_outcome(outcome);
                             }
                             completed_entries += entry_count;
+                            let now_instant = Instant::now();
+                            speed_samples.push_back((now_instant, entry_count));
+                            let cutoff = now_instant.checked_sub(SPEED_WINDOW);
+                            while let Some(&(t, _)) = speed_samples.front() {
+                                if cutoff.is_some_and(|c| t < c) {
+                                    speed_samples.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
                             if let Ok(mut guard) = last_progress.lock() {
                                 *guard = Instant::now();
                             }
@@ -1325,8 +1337,7 @@ impl TaskRunner {
                             if last_emit.elapsed() >= Duration::from_millis(100)
                                 || finished_jobs == total_jobs
                             {
-                                let rate = completed_entries as f64
-                                    / started.elapsed().as_secs_f64().max(0.001);
+                                let rate = window_speed(&speed_samples, started, Instant::now());
                                 self.emit_state(
                                     TaskState::Translating,
                                     Some(self.data.get_progress()),
@@ -1358,7 +1369,7 @@ impl TaskRunner {
         }
         self.had_request_error = ctx.request_errors.load(Ordering::SeqCst) > 0;
         if result.is_ok() {
-            let rate = completed_entries as f64 / started.elapsed().as_secs_f64().max(0.001);
+            let rate = window_speed(&speed_samples, started, Instant::now());
             self.emit_state(
                 TaskState::Translating,
                 Some(self.data.get_progress()),
@@ -1445,6 +1456,16 @@ impl TaskRunner {
             self.job.translate_type,
         )
     }
+}
+
+/// 实时速度统计窗口：只统计最近 4 秒内完成的条目，避免累计平均随时间单调衰减。
+const SPEED_WINDOW: Duration = Duration::from_secs(4);
+
+/// 计算滑动窗口内的实时速度（条/秒）。窗口未满时按已运行时长折算，避免开头被低估。
+fn window_speed(samples: &VecDeque<(Instant, usize)>, started: Instant, at: Instant) -> f64 {
+    let span = at.saturating_duration_since(started).min(SPEED_WINDOW);
+    let count: usize = samples.iter().map(|(_, n)| *n).sum();
+    count as f64 / span.as_secs_f64().max(0.001)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

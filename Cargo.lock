@@ -141,6 +141,7 @@ dependencies = [
  "async-channel",
  "chrono",
  "csv",
+ "embed-resource",
  "encoding_rs",
  "gpui-icons",
  "gpui-kit",

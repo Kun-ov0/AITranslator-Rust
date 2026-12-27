@@ -11,7 +11,7 @@ mod widgets;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use ai_translator::data::{has_failed_data, load_input, merge_task, save_source_from_input};
@@ -50,6 +50,14 @@ pub use dialogs::{CommNameMode, DialogState, ParamTarget};
 pub use model::CommInputs;
 
 gpui_kit::actions!(translator, [ManualTranslate]);
+
+/// 应用图标（与 exe 图标资源同源），用于窗口内标题栏左侧展示。
+static APP_ICON: LazyLock<Arc<gpui_kit::Image>> = LazyLock::new(|| {
+    Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Ico,
+        include_bytes!("../../assets/Icon.ico").to_vec(),
+    ))
+});
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -1716,12 +1724,11 @@ impl AppRoot {
             .flex()
             .items_center()
             .gap(theme.space(2.))
-            .child(icon(
-                LucideIcon::Languages,
-                4.5,
-                theme.colors.sidebar_foreground,
-                theme,
-            ))
+            .child(
+                gpui_kit::img(APP_ICON.clone())
+                    .w(theme.space(4.5))
+                    .h(theme.space(4.5)),
+            )
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
