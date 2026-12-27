@@ -306,6 +306,8 @@ static RE_HEX_COLOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{3,8}$").unwrap());
 static RE_PAREN_NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[（(]\d+[a-zA-Z]*[)）]").unwrap());
+static RE_CSS_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+(\.\d+)?(px|em|rem|%|vh|vw|pt|ms)(\s|$)").unwrap());
 static RE_CSS_RULE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[.#\w\-\[][^{}]*\{[^{}]*:[^{}]*\}").unwrap());
 static RE_CSS_CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[.#][\w-]+$").unwrap());
@@ -426,6 +428,25 @@ fn is_wrapped_label(t: &str) -> bool {
     !inner
         .iter()
         .any(|c| matches!(c, ')' | '}' | '>' | ']'))
+}
+
+/// 全小写点分标识符（如 nw.gui）：各段至少两个字符，仅含小写字母/下划线。
+fn is_lower_dotted_ident(t: &str) -> bool {
+    if t.chars().count() > 20 || t.chars().any(char::is_whitespace) || !t.contains('.') {
+        return false;
+    }
+    let mut segments = 0usize;
+    for seg in t.split('.') {
+        if seg.len() < 2
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_')
+        {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
 }
 
 /// 判断文本是否不需要翻译（纯数字/路径/URL/占位符/代码标识符等），是则返回 true。
@@ -559,7 +580,7 @@ pub fn should_skip_translation(text: &str) -> bool {
             "vec4(", "vec2 ", "vec3 ", "vec4 ", "varying vec", "varying float", "uniform vec",
             "uniform float", "uniform sampler", "uniform mat", "attribute vec", "attribute float",
             "texture2D", "gl_Position", "gl_FragColor", "gl_PointSize", "void main", "@font-face",
-            "clamp(", "smoothstep(",
+            "clamp(", "smoothstep(", "-webkit-", "-moz-",
         ];
         let decl_like = (t.starts_with("var ")
             || t.starts_with("let ")
@@ -589,8 +610,8 @@ pub fn should_skip_translation(text: &str) -> bool {
         if RE_DOTTED_CALL.is_match(t) {
             return true;
         }
-        // CSS 声明片段（如 @font-face { font-family:）
-        if RE_CSS_RULE.is_match(t) {
+        // CSS 声明片段（如 @font-face { font-family:）与尺寸值（如 1px 1px 0 #222）
+        if RE_CSS_RULE.is_match(t) || RE_CSS_VALUE.is_match(t) {
             return true;
         }
         // 赋值语句（如 blendMode = 1 / Anna = 3）
@@ -640,7 +661,7 @@ pub fn should_skip_translation(text: &str) -> bool {
             }
         }
     }
-    // 15. 点分标识符（如 Galv.PIC / Galv.QUEST.complete），插件命名空间/资源名不翻译
+    // 15. 点分标识符（如 Galv.PIC / Galv.QUEST.complete / nw.gui），插件命名空间/资源名不翻译
     if !has_cjk_kana_hangul(t) && !t.chars().any(char::is_whitespace) && t.contains('.') {
         let segments: Vec<&str> = t.split('.').collect();
         if segments.iter().all(|seg| {
@@ -652,6 +673,9 @@ pub fn should_skip_translation(text: &str) -> bool {
             let all_upper = seg.len() >= 2 && seg.chars().all(|c| c.is_ascii_uppercase());
             all_upper || seg.chars().any(|c| c.is_ascii_digit() || c == '_')
         }) {
+            return true;
+        }
+        if is_lower_dotted_ident(t) {
             return true;
         }
     }
@@ -706,6 +730,21 @@ pub fn should_skip_translation(text: &str) -> bool {
                 return true;
             }
         }
+        // 符号前缀的音效/资源标识（如 !ground76）：无空格，其余部分为字母数字且同时含字母和数字
+        if char_len <= 20 && !t.chars().any(char::is_whitespace) {
+            let mut chars = t.chars();
+            if let Some(first) = chars.next() {
+                if !first.is_alphanumeric() {
+                    let rest: String = chars.collect();
+                    if rest.chars().all(|c| c.is_ascii_alphanumeric())
+                        && rest.chars().any(|c| c.is_ascii_digit())
+                        && rest.chars().any(|c| c.is_ascii_alphabetic())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     false
 }
@@ -754,12 +793,15 @@ pub fn is_code_or_noise(text: &str) -> bool {
         "<script", "</div", "</span", "<img", "onclick=", "style=\"", "!important",
         "querySelector", "getElementById", "addEventListener", "function(", "typeof ",
         "data-src", "data-event", ":not(", ":last-child", ":first-child",
-        "getBoundingClientRect", ".jpg", ".png", ".ogg", ".wav", ".webm",
+        "getBoundingClientRect", ".jpg", ".png", ".ogg", ".wav", ".webm", "-webkit-", "-moz-",
     ];
     if web_kws.iter().any(|kw| t.contains(kw) || low.contains(kw)) {
         return true;
     }
-    if RE_CSS_RULE.is_match(t) {
+    if RE_CSS_RULE.is_match(t) || RE_CSS_VALUE.is_match(t) {
+        return true;
+    }
+    if !has_cjk && is_lower_dotted_ident(t) {
         return true;
     }
     if !has_cjk && RE_CSS_CLASS.is_match(t) {
@@ -916,6 +958,10 @@ mod tests {
             "'Fish - 1-Menu1-4') {",
             "%blur%",
             "%SPRITE_UNIFORMS%",
+            "nw.gui",
+            "(-webkit-video-playable-inline)",
+            "!ground76",
+            "1px 1px 0 #222",
             "",
         ] {
             assert!(should_skip_translation(text), "应跳过: {text:?}");

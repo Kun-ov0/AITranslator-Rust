@@ -33,6 +33,19 @@ impl MockServer {
     }
 
     fn start_with_options(delay: Duration, fail_first: usize) -> Self {
+        Self::start_with_full_options(delay, fail_first, 0)
+    }
+
+    /// 模拟模型漏行：输入行数达到 min_lines 时只返回一行译文。
+    fn start_with_mismatch(min_lines: usize) -> Self {
+        Self::start_with_full_options(Duration::ZERO, 0, min_lines)
+    }
+
+    fn start_with_full_options(
+        delay: Duration,
+        fail_first: usize,
+        mismatch_min_lines: usize,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -46,6 +59,8 @@ impl MockServer {
         let max_in_flight_thread = max_in_flight.clone();
         let fail_first = Arc::new(AtomicUsize::new(fail_first));
         let fail_first_thread = fail_first.clone();
+        let mismatch_min_lines = Arc::new(mismatch_min_lines);
+        let mismatch_thread = mismatch_min_lines.clone();
         thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -54,6 +69,7 @@ impl MockServer {
                         let in_flight = in_flight_thread.clone();
                         let max_in_flight = max_in_flight_thread.clone();
                         let fail_first = fail_first_thread.clone();
+                        let mismatch_min_lines = mismatch_thread.clone();
                         thread::spawn(move || {
                             let _ = handle_connection(
                                 stream,
@@ -62,6 +78,7 @@ impl MockServer {
                                 &in_flight,
                                 &max_in_flight,
                                 &fail_first,
+                                &mismatch_min_lines,
                             );
                         });
                     }
@@ -106,10 +123,11 @@ fn handle_connection(
     in_flight: &Arc<AtomicUsize>,
     max_in_flight: &Arc<AtomicUsize>,
     fail_first: &Arc<AtomicUsize>,
+    mismatch_min_lines: &Arc<usize>,
 ) -> std::io::Result<()> {
     let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     max_in_flight.fetch_max(current, Ordering::SeqCst);
-    let result = handle_connection_inner(stream, requests, delay, fail_first);
+    let result = handle_connection_inner(stream, requests, delay, fail_first, mismatch_min_lines);
     in_flight.fetch_sub(1, Ordering::SeqCst);
     result
 }
@@ -119,6 +137,7 @@ fn handle_connection_inner(
     requests: &Arc<Mutex<Vec<String>>>,
     delay: Duration,
     fail_first: &Arc<AtomicUsize>,
+    mismatch_min_lines: &Arc<usize>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buffer = Vec::new();
@@ -171,6 +190,12 @@ fn handle_connection_inner(
         return stream.flush();
     }
     let content = translate_request(&body);
+    let min_lines = **mismatch_min_lines;
+    let content = if min_lines > 0 && content.lines().count() >= min_lines {
+        content.lines().next().unwrap_or("").to_string()
+    } else {
+        content
+    };
     let payload = serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": content}}],
         "usage": {"completion_tokens": 8}
@@ -647,5 +672,81 @@ fn transient_server_error_is_retried() {
         2,
         "首次 500 后应自动重试并成功"
     );
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn batch_line_mismatch_splits_instead_of_per_entry_fallback() {
+    let paths = make_base();
+    write_test_template(&paths, "测试模板", "不清理", "文本", "其他");
+    // 输入行数 >= 3 时只返回一行，模拟模型漏行；2 条及以下正常返回
+    let server = MockServer::start_with_mismatch(3);
+
+    let dic = "splitbatch";
+    let task_dir = paths.task_dir(dic);
+    fs::create_dir_all(&task_dir).unwrap();
+    let mut source = StrMap::new();
+    for text in ["こんにちは", "さようなら", "ありがとう", "Hello"] {
+        source.insert(text.to_string(), text.to_string());
+    }
+    save_json(
+        &paths.data_file(dic, TranslateType::Kv, GenerateFileType::Source),
+        &source,
+    )
+    .unwrap();
+    let task_config = TaskConfig {
+        file_name: "input.json".to_string(),
+        template_config: Some("测试模板".to_string()),
+        translate_type: TranslateType::Kv,
+        progress: 0.0,
+        replaces: Default::default(),
+        state: TaskState::Pause,
+    };
+    save_json(&task_dir.join("配置文件.json"), &task_config).unwrap();
+
+    let bundle = ai_translator::engine::load_template_bundle(&paths, "测试模板").unwrap();
+    let job = TaskJob {
+        dic_name: dic.to_string(),
+        file_name: "input.json".to_string(),
+        translate_type: TranslateType::Kv,
+        template: bundle.config,
+        replaces: bundle.replaces,
+        example: bundle.example,
+        clean_rule: bundle.clean_rule,
+        verification_rule: bundle.verification_rule,
+        communicator: communicator(&server),
+        translate_failed_again: false,
+        translate_failed_times: 0,
+        disable_thinking: false,
+        max_workers: 4,
+    };
+    let (tx, rx) = async_channel::unbounded();
+    let engine = Engine::new(paths.clone(), tx);
+    engine.start_task(job);
+    let (outcome, logs) = wait_for_finish(&rx, dic);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+
+    // 4 条合并为 1 批：首次不匹配 + 拆成 2+2 两批成功 = 3 个请求；
+    // 旧逻辑整批降级为逐条需要 5 个请求。
+    assert_eq!(
+        server.requests().len(),
+        3,
+        "应通过拆批恢复而不是整批逐条降级，日志:\n{}",
+        logs.join("\n")
+    );
+    assert!(
+        logs.iter().any(|line| line.contains("拆分为两批重试")),
+        "应记录拆批日志，日志:\n{}",
+        logs.join("\n")
+    );
+
+    let successful: StrMap = ai_translator::persist::load_json(
+        &paths.data_file(dic, TranslateType::Kv, GenerateFileType::Successful),
+    )
+    .unwrap();
+    assert_eq!(successful.get("こんにちは").map(String::as_str), Some("你好"));
+    assert_eq!(successful.get("さようなら").map(String::as_str), Some("再见"));
+    assert_eq!(successful.get("ありがとう").map(String::as_str), Some("谢谢"));
+    assert_eq!(successful.get("Hello").map(String::as_str), Some("你好世界"));
     let _ = fs::remove_dir_all(paths.base());
 }

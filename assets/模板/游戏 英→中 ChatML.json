@@ -6,7 +6,7 @@
   "CleanTemplate": "游戏",
   "HistoryCount": 5,
   "TranslatePrams_FirstMult": {
-    "MaxTokens": 400,
+    "MaxTokens": 600,
     "Temperature": 0.6,
     "FrequencyPenalty": 0.0,
     "PresencePenalty": 0.0,
