@@ -36,7 +36,7 @@ impl MockServer {
         Self::start_with_full_options(delay, fail_first, 0)
     }
 
-    /// 模拟模型漏行：输入行数达到 min_lines 时只返回一行译文。
+    /// 模拟模型漏行：输出行数达到 min_lines 时只返回一行译文。
     fn start_with_mismatch(min_lines: usize) -> Self {
         Self::start_with_full_options(Duration::ZERO, 0, min_lines)
     }
@@ -220,6 +220,26 @@ fn translate_request(body: &str) -> String {
         .and_then(|m| m["content"].as_str())
         .unwrap_or("")
         .to_string();
+    // 编号批量请求："1. 原文\n2. 原文..."，按编号逐条返回译文
+    let numbered: Vec<(&str, &str)> = user_content
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (num, rest) = line.split_once(". ")?;
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                Some((num, rest))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if numbered.first().map(|(num, _)| *num) == Some("1") {
+        return numbered
+            .iter()
+            .map(|(num, text)| format!("{num}. {}", translate_line(text)))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     let input = user_content
         .rsplit_once('：')
         .map(|(_, rest)| rest)
@@ -244,6 +264,19 @@ fn translate_line(line: &str) -> String {
     } else {
         "译文".to_string()
     }
+}
+
+fn last_user_content(body: &serde_json::Value) -> &str {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+        })
+        .unwrap_or("")
 }
 
 fn make_base() -> AppPaths {
@@ -679,6 +712,11 @@ fn transient_server_error_is_retried() {
 fn batch_line_mismatch_splits_instead_of_per_entry_fallback() {
     let paths = make_base();
     write_test_template(&paths, "测试模板", "不清理", "文本", "其他");
+    // 模板默认带空行停止符，验证批量请求会移除它（编号输出为多行，空行会截断后续条目）
+    let cfg_path = paths.template_config_file("测试模板");
+    let mut cfg: DefaultTemplateConfig = ai_translator::persist::load_json(&cfg_path).unwrap();
+    cfg.params_mult.stops = vec!["\n\n".to_string(), "<|im_end|>".to_string()];
+    save_json(&cfg_path, &cfg).unwrap();
     // 输入行数 >= 3 时只返回一行，模拟模型漏行；2 条及以下正常返回
     let server = MockServer::start_with_mismatch(3);
 
@@ -726,7 +764,7 @@ fn batch_line_mismatch_splits_instead_of_per_entry_fallback() {
     let (outcome, logs) = wait_for_finish(&rx, dic);
     assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
 
-    // 4 条合并为 1 批：首次不匹配 + 拆成 2+2 两批成功 = 3 个请求；
+    // 4 条合并为 1 批：编号响应被截断不匹配 → 拆成 2+2 两批成功 = 3 个请求；
     // 旧逻辑整批降级为逐条需要 5 个请求。
     assert_eq!(
         server.requests().len(),
@@ -738,6 +776,24 @@ fn batch_line_mismatch_splits_instead_of_per_entry_fallback() {
         logs.iter().any(|line| line.contains("拆分为两批重试")),
         "应记录拆批日志，日志:\n{}",
         logs.join("\n")
+    );
+
+    // 批量请求应使用编号输入与编号输出指令，且不带空行停止符
+    let requests = server.requests();
+    let first_body: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    let first_user = last_user_content(&first_body);
+    assert!(
+        first_user.contains("严格按编号输出"),
+        "批量请求应要求编号输出: {first_user}"
+    );
+    assert!(
+        first_user.contains("1. こんにちは") && first_user.contains("4. Hello"),
+        "批量请求应带编号列表: {first_user}"
+    );
+    let stops = first_body["stop"].as_array().unwrap();
+    assert!(
+        !stops.iter().any(|s| s == "\n\n"),
+        "批量请求不应使用空行停止符: {stops:?}"
     );
 
     let successful: StrMap = ai_translator::persist::load_json(

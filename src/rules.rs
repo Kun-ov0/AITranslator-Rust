@@ -652,6 +652,10 @@ pub fn should_skip_translation(text: &str) -> bool {
         if t.contains("%c") {
             return true;
         }
+        // 代码块片段（如 } else { / } catch {）
+        if char_len <= 30 && t.contains('{') && t.contains('}') {
+            return true;
+        }
     }
     // 14. 非字母数字开头的极短符号片段（如 @c / @r / 'D），不构成自然语言
     if !has_cjk_kana_hangul(t) && char_len <= 4 {
@@ -730,13 +734,15 @@ pub fn should_skip_translation(text: &str) -> bool {
                 return true;
             }
         }
-        // 符号前缀的音效/资源标识（如 !ground76）：无空格，其余部分为字母数字且同时含字母和数字
+        // 符号前缀的音效/资源标识（如 !ground76 / !Idle-Kate1）：无空格，其余部分为字母数字/连字符且同时含字母和数字
         if char_len <= 20 && !t.chars().any(char::is_whitespace) {
             let mut chars = t.chars();
             if let Some(first) = chars.next() {
                 if !first.is_alphanumeric() {
                     let rest: String = chars.collect();
-                    if rest.chars().all(|c| c.is_ascii_alphanumeric())
+                    if rest
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                         && rest.chars().any(|c| c.is_ascii_digit())
                         && rest.chars().any(|c| c.is_ascii_alphabetic())
                     {
@@ -961,6 +967,8 @@ mod tests {
             "nw.gui",
             "(-webkit-video-playable-inline)",
             "!ground76",
+            "!Idle-Kate1",
+            "} else {",
             "1px 1px 0 #222",
             "",
         ] {

@@ -1469,6 +1469,115 @@ fn window_speed(samples: &VecDeque<(Instant, usize)>, started: Instant, at: Inst
     count as f64 / span.as_secs_f64().max(0.001)
 }
 
+/// 批量翻译固定指令：要求模型按编号逐条输出，解析时按编号对齐，避免换行数错位。
+const BATCH_INSTRUCTION: &str =
+    "请逐条翻译以下文本，严格按编号输出，每条一行，格式为：编号. 译文。不要解释，不要添加额外内容，不要修改编号。";
+
+/// 将待翻译条目拼成编号列表（`1. 原文`），配合 [`parse_numbered_batch`] 按编号对齐译文。
+fn format_numbered_input(values: &[String]) -> String {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {}", i + 1, s))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 识别编号行（如 `1. 译文`、`2、译文`、`3：译文`），返回 (编号, 内容)。
+fn split_numbered_line(line: &str) -> Option<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 3 {
+        return None;
+    }
+    let idx: usize = line[..i].parse().ok()?;
+    let rest = line[i..].trim_start();
+    let sep = rest.chars().next()?;
+    if !matches!(sep, '.' | '、' | ')' | ':' | '：' | ']' | '】' | '-') {
+        return None;
+    }
+    Some((idx, rest[sep.len_utf8()..].trim_start()))
+}
+
+/// 去掉“译文：”“translated:”等标签前缀，返回标签后的内容。
+fn strip_translation_label(line: &str) -> Option<&str> {
+    let lower = line.to_ascii_lowercase();
+    for label in ["译文", "翻译", "translated", "translation"] {
+        if lower.starts_with(label) {
+            let rest = line[label.len()..].trim_start();
+            if let Some(inner) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
+                return Some(inner.trim_start());
+            }
+        }
+    }
+    None
+}
+
+/// 解析批量翻译的编号输出：按编号切块，允许译文跨多行，兼容 Markdown 代码块与“译文：”标签；
+/// 仅当编号恰好覆盖 1..=expected 时返回结果，否则返回 None 由上层拆批重试。
+fn parse_numbered_batch(raw: &str, expected: usize) -> Option<Vec<String>> {
+    if raw.trim().is_empty() || expected == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("```"))
+        .collect();
+    let mut blocks: Vec<(usize, Vec<&str>)> = Vec::new();
+    let mut current: Option<(usize, Vec<&str>)> = None;
+    for &line in &lines {
+        if let Some((idx, rest)) = split_numbered_line(line) {
+            if let Some((cur_idx, cur_lines)) = current.take() {
+                blocks.push((cur_idx, cur_lines));
+            }
+            current = Some((idx, vec![rest]));
+        } else if let Some((_, cur_lines)) = current.as_mut() {
+            cur_lines.push(line);
+        }
+    }
+    if let Some((cur_idx, cur_lines)) = current.take() {
+        blocks.push((cur_idx, cur_lines));
+    }
+    if blocks.is_empty() {
+        // 模型完全没输出编号时，行数恰好匹配则按顺序兜底。
+        return if lines.len() == expected {
+            Some(lines.into_iter().map(str::to_string).collect())
+        } else {
+            None
+        };
+    }
+    let mut results: Vec<Option<String>> = vec![None; expected];
+    for (idx, block_lines) in blocks {
+        if idx == 0 || idx > expected {
+            continue;
+        }
+        let labeled = block_lines
+            .iter()
+            .find_map(|line| strip_translation_label(line).map(str::to_string));
+        let text = match labeled {
+            Some(content) if !content.trim().is_empty() => content,
+            _ => block_lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if !text.trim().is_empty() {
+            results[idx - 1] = Some(text);
+        }
+    }
+    if results.iter().all(Option::is_some) {
+        Some(results.into_iter().map(|r| r.unwrap_or_default()).collect())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TryType {
     Single,
@@ -1583,7 +1692,12 @@ impl WorkerContext {
         let headers = self.headers();
         let params = match kind {
             TryType::Single => self.template.params_single.clone(),
-            TryType::Mult => self.template.params_mult.clone(),
+            TryType::Mult => {
+                let mut params = self.template.params_mult.clone();
+                // 编号批量输出为多行文本，空行停止符会截断后续条目，批量阶段移除 "\n\n"。
+                params.stops.retain(|stop| stop != "\n\n");
+                params
+            }
             TryType::Retry => self.template.params_retry.clone(),
         };
         let input = format!("{prompt_with_text}{text}");
@@ -1641,20 +1755,32 @@ impl WorkerContext {
             positions_list.push(pos);
             processed.push(text);
         }
-        let joined = processed.join("\n");
-        let prompt = format!("{}\n", self.last_prompt());
+        let numbered = format_numbered_input(&processed);
+        let prompt = format!("{BATCH_INSTRUCTION}\n");
         let hist = history.iter().cloned().collect::<Vec<_>>();
-        let result = self.call(&joined, &prompt, &hist, TryType::Mult).await?;
-        let parts: Vec<&str> = result.split('\n').collect();
-        if parts.len() != merge_values.len() {
+        let result = self.call(&numbered, &prompt, &hist, TryType::Mult).await?;
+        let Some(parts) = parse_numbered_batch(&result, merge_values.len()) else {
             return Ok(None);
-        }
+        };
         let out = parts
             .iter()
             .enumerate()
             .map(|(i, s)| insert_newlines(s, &positions_list[i]))
             .collect();
         Ok(Some(out))
+    }
+
+    /// TXT 批量：编号输入 + 编号输出解析（不做换行保护，保持原始逐行语义）。
+    async fn translate_mult_raw(
+        &self,
+        history: &VecDeque<ExampleDialogue>,
+        merge_values: &[String],
+    ) -> Result<Option<Vec<String>>, AppError> {
+        let numbered = format_numbered_input(merge_values);
+        let prompt = format!("{BATCH_INSTRUCTION}\n");
+        let hist = history.iter().cloned().collect::<Vec<_>>();
+        let result = self.call(&numbered, &prompt, &hist, TryType::Mult).await?;
+        Ok(parse_numbered_batch(&result, merge_values.len()))
     }
 
     /// 每个 worker 维护独立历史（类似参考项目的线程本地 context），避免并发上下文串扰。
@@ -1787,7 +1913,7 @@ impl WorkerContext {
         Ok(outcomes)
     }
 
-    /// 合并请求填充译文：换行数不匹配或请求出错时二分拆批重试，
+    /// 合并请求填充译文：编号输出解析失败或请求出错时二分拆批重试，
     /// 避免大批次整批降级为逐条请求导致请求数暴增。
     async fn fill_text_batch(
         &self,
@@ -1814,7 +1940,7 @@ impl WorkerContext {
                 return Ok(());
             }
             Ok(None) => {
-                self.emit_log(format!("[{now}]批量翻译换行数量不匹配，拆分为两批重试。"));
+                self.emit_log(format!("[{now}]批量翻译编号解析失败，拆分为两批重试。"));
             }
             Err(err) if err.is_cancelled() => return Err(err),
             Err(err) => {
@@ -1833,7 +1959,7 @@ impl WorkerContext {
         Ok(())
     }
 
-    /// TXT：按行合并，换行数不匹配或批量失败时先重试再二分拆批。
+    /// TXT：按编号合并请求，解析失败或请求出错时二分拆批重试。
     async fn execute_txt_batch(
         &self,
         items: Vec<TxtItem>,
@@ -1866,7 +1992,7 @@ impl WorkerContext {
         Ok(outcomes)
     }
 
-    /// TXT 合并请求填充译文：换行数不匹配或请求出错时二分拆批重试。
+    /// TXT 合并请求填充译文：编号输出解析失败或请求出错时二分拆批重试。
     async fn fill_txt_batch(
         &self,
         sources: &[String],
@@ -1884,18 +2010,15 @@ impl WorkerContext {
             }
             return Ok(());
         }
-        let joined = sources.join("\n");
-        match self.translate_raw(history, &joined, true, TryType::Mult).await {
-            Ok(result_mult) => {
-                let parts: Vec<String> =
-                    result_mult.split('\n').map(|s| s.to_string()).collect();
-                if parts.len() == sources.len() {
-                    for (slot, text) in out.iter_mut().zip(parts.into_iter()) {
-                        *slot = Some(text);
-                    }
-                    return Ok(());
+        match self.translate_mult_raw(history, sources).await {
+            Ok(Some(parts)) => {
+                for (slot, text) in out.iter_mut().zip(parts.into_iter()) {
+                    *slot = Some(text);
                 }
-                self.emit_log(format!("[{now}]批量翻译换行数量不匹配，拆分为两批重试。"));
+                return Ok(());
+            }
+            Ok(None) => {
+                self.emit_log(format!("[{now}]批量翻译编号解析失败，拆分为两批重试。"));
             }
             Err(err) if err.is_cancelled() => return Err(err),
             Err(err) => {
@@ -2547,4 +2670,68 @@ pub fn load_template_bundle(
         clean_rule,
         verification_rule,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_numbered_batch_handles_common_formats() {
+        // 标准编号输出
+        let raw = "1. 你好\n2. 再见\n3. 谢谢";
+        assert_eq!(
+            parse_numbered_batch(raw, 3),
+            Some(vec!["你好".into(), "再见".into(), "谢谢".into()])
+        );
+        // 带 Markdown 代码块与“译文：”标签
+        let raw = "```\n1. 译文：你好\n2. 翻译：再见\n```";
+        assert_eq!(
+            parse_numbered_batch(raw, 2),
+            Some(vec!["你好".into(), "再见".into()])
+        );
+        // 多行译文归入同一编号块
+        let raw = "1. 第一行\n第二行\n2. 第二条";
+        assert_eq!(
+            parse_numbered_batch(raw, 2),
+            Some(vec!["第一行\n第二行".into(), "第二条".into()])
+        );
+        // 不同分隔符（、）:：]】-）
+        let raw = "1、甲\n2：乙\n3) 丙";
+        assert_eq!(
+            parse_numbered_batch(raw, 3),
+            Some(vec!["甲".into(), "乙".into(), "丙".into()])
+        );
+        // 多余编号条目只取前 N 条
+        let raw = "1. 甲\n2. 乙\n3. 丙\n4. 丁";
+        assert_eq!(
+            parse_numbered_batch(raw, 2),
+            Some(vec!["甲".into(), "乙".into()])
+        );
+    }
+
+    #[test]
+    fn parse_numbered_batch_rejects_incomplete_or_misaligned_output() {
+        // 缺少编号
+        assert_eq!(parse_numbered_batch("1. 甲\n3. 丙", 3), None);
+        // 编号不连续
+        assert_eq!(parse_numbered_batch("1. 甲\n2. 乙", 3), None);
+        // 重复编号覆盖后仍有缺口
+        assert_eq!(parse_numbered_batch("1. 甲\n1. 甲二\n3. 丙", 3), None);
+        // 没有编号且行数不匹配
+        assert_eq!(parse_numbered_batch("甲\n乙", 3), None);
+        // 空输出
+        assert_eq!(parse_numbered_batch("", 2), None);
+        // 没有编号但行数恰好匹配时按顺序兜底
+        assert_eq!(
+            parse_numbered_batch("甲\n乙", 2),
+            Some(vec!["甲".into(), "乙".into()])
+        );
+    }
+
+    #[test]
+    fn format_numbered_input_adds_sequential_numbers() {
+        let values = vec!["Hello".to_string(), "World".to_string()];
+        assert_eq!(format_numbered_input(&values), "1. Hello\n2. World");
+    }
 }
