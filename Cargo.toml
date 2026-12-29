@@ -1,6 +1,6 @@
 [package]
 name = "ai-translator"
-version = "2.2.3"
+version = "0.1.0"
 edition = "2024"
 description = "AITranslator 的 Rust + GPUI 移植版本"
 

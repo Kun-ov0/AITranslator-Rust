@@ -33,6 +33,9 @@
 #### 感谢
 感谢smzh提供的python翻译脚本用于学习
 
+#### 参考项目
+- [MTool-Translator](https://github.com/WWWee80/MTool-Translator)：并发翻译、失败流转与退避重试等逻辑参考了该项目的实现
+
 #### 开源声明
 项目使用到了以下开源库
 - [gpui / gpui-pre](https://github.com/zed-industries/zed)（GPUI 框架）
