@@ -2252,7 +2252,10 @@ struct OpenAiClient {
     api_key: String,
     model: String,
     extended_params: String,
-    disable_thinking: bool,
+    /// 根据模型与接口地址自动识别的关闭思考字段（未开启或无法识别时为空）。
+    thinking_fields: serde_json::Map<String, serde_json::Value>,
+    /// 服务端返回 400 拒绝思考参数后置位，后续请求不再注入。
+    thinking_rejected: Arc<AtomicBool>,
     /// 本地 llama-server：无限流压力，失败后快速重试。
     is_local: bool,
     log_tx: Sender<EngineEvent>,
@@ -2276,6 +2279,196 @@ struct ChatRequest<'a> {
     stop: &'a [String],
 }
 
+/// 判断接口地址是否属于本地或自建服务（回环地址或局域网私有网段）。
+fn is_self_hosted_base(base_url: &str) -> bool {
+    let base = base_url.to_ascii_lowercase();
+    if base.contains("localhost")
+        || base.contains("127.0.0.1")
+        || base.contains("0.0.0.0")
+        || base.contains("[::1]")
+    {
+        return true;
+    }
+    if base.contains("://192.168.") || base.contains("://10.") {
+        return true;
+    }
+    (16..=31).any(|n| base.contains(&format!("://172.{n}.")))
+}
+
+/// 按模型名与接口地址识别厂商，返回需要注入的「关闭思考」请求字段。
+/// 识别不到厂商时返回空（不发送未知字段，避免严格服务端直接返回 400）。
+fn build_thinking_fields(
+    model: &str,
+    base_url: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::{Map, Value, json};
+
+    let model = model.to_ascii_lowercase();
+    let base = base_url.to_ascii_lowercase();
+    let mut fields = Map::new();
+
+    // 强制思考模型：参数关不掉，直接不发送，避免无效参数或报错。
+    let forced_thinking = model.contains("reasoner")
+        || model.ends_with("-r1")
+        || model.contains("-r1-")
+        || model.contains("k2-thinking")
+        || model.contains("glm-5.3")
+        || model.contains("glm-5.4");
+    if forced_thinking {
+        return fields;
+    }
+
+    // 阿里云百炼 / 魔搭等网关：统一使用 enable_thinking（覆盖 Qwen、DeepSeek、Kimi、GLM）。
+    if base.contains("dashscope")
+        || base.contains("bailian")
+        || base.contains("modelscope")
+        || base.contains("aliyuncs.com")
+    {
+        fields.insert("enable_thinking".to_string(), Value::Bool(false));
+        return fields;
+    }
+
+    // OpenRouter 等聚合网关：统一使用 reasoning.enabled=false。
+    if base.contains("openrouter") {
+        fields.insert("reasoning".to_string(), json!({ "enabled": false }));
+        return fields;
+    }
+
+    // 本地 / 自建服务（llama.cpp、vLLM、SGLang、LocalAI 等）：
+    // chat_template_kwargs 为主，reasoning_effort=none 兼容新版 llama.cpp 与 vLLM。
+    if is_self_hosted_base(&base) || model == "local" {
+        fields.insert(
+            "chat_template_kwargs".to_string(),
+            json!({ "enable_thinking": false }),
+        );
+        fields.insert("reasoning_effort".to_string(), Value::String("none".to_string()));
+        return fields;
+    }
+
+    let is_qwen = model.contains("qwen");
+    let is_glm = model.contains("glm") || base.contains("bigmodel.cn") || base.contains("z.ai");
+    let is_deepseek = model.contains("deepseek") || base.contains("deepseek");
+    let is_kimi = model.contains("kimi")
+        || model.contains("moonshot")
+        || base.contains("moonshot")
+        || base.contains("kimi.com");
+    let is_minimax = model.contains("minimax") || base.contains("minimax");
+
+    if is_qwen {
+        fields.insert("enable_thinking".to_string(), Value::Bool(false));
+    } else if is_glm || is_deepseek || is_kimi || is_minimax {
+        // 智谱 GLM、DeepSeek、Kimi 官方、MiniMax 均使用 thinking.type=disabled。
+        fields.insert("thinking".to_string(), json!({ "type": "disabled" }));
+    }
+    fields
+}
+
+/// 将思考参数字段合并进请求体：对象字段做浅合并，保留扩展参数里已有的其他键。
+fn merge_thinking_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    fields: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in fields {
+        match (object.get_mut(key), value) {
+            (
+                Some(serde_json::Value::Object(existing)),
+                serde_json::Value::Object(incoming),
+            ) => {
+                for (k, v) in incoming {
+                    existing.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// 判断 HTTP 400 响应是否是因为服务端不识别注入的关闭思考参数。
+fn is_thinking_param_rejection(
+    status: u16,
+    body: &str,
+    injected: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if status != 400 || injected.is_empty() {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    let mentions_injected = injected
+        .keys()
+        .any(|k| lower.contains(&k.to_ascii_lowercase()));
+    let mentions_thinking_field = [
+        "enable_thinking",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "thinking",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if mentions_injected || mentions_thinking_field {
+        return true;
+    }
+    let mentions_unknown = lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unsupported")
+        || lower.contains("unexpected")
+        || lower.contains("not allowed")
+        || lower.contains("invalid");
+    let mentions_param = lower.contains("param")
+        || lower.contains("argument")
+        || lower.contains("field")
+        || lower.contains("key");
+    mentions_unknown && mentions_param
+}
+
+/// 剥离模型输出中的 `<think>...</think>` 思考块（大小写不敏感，兼容未闭合或缺少开标签的情况）。
+fn strip_think_blocks(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    const OPEN: &str = "<think";
+    const CLOSE: &str = "</think>";
+    if !lower.contains(OPEN) {
+        // 个别模板只输出思考内容后直接闭合（缺少开标签），取最后一个闭合标签之后的内容。
+        if let Some(pos) = lower.rfind(CLOSE) {
+            return input[pos + CLOSE.len()..].to_string();
+        }
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let Some(rel_start) = lower[cursor..].find(OPEN) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + rel_start;
+        // 只把 `<think>` 或 `<think ...>` 当作思考标签，避免误伤 `<thinking>` 之类的普通文本。
+        let after = lower[start + OPEN.len()..].chars().next();
+        let is_tag = matches!(after, Some('>')) || after.is_some_and(|c| c.is_ascii_whitespace());
+        if !is_tag {
+            out.push_str(&input[cursor..start + OPEN.len()]);
+            cursor = start + OPEN.len();
+            continue;
+        }
+        out.push_str(&input[cursor..start]);
+        let Some(rel_tag_end) = lower[start..].find('>') else {
+            out.push_str(&input[start..]);
+            break;
+        };
+        let tag_end = start + rel_tag_end + 1;
+        match lower[tag_end..].find(CLOSE) {
+            Some(rel_close) => {
+                cursor = tag_end + rel_close + CLOSE.len();
+            }
+            None => {
+                // 思考块未闭合（如输出被截断），丢弃剩余内容。
+                cursor = input.len();
+            }
+        }
+    }
+    out
+}
+
 impl OpenAiClient {
     fn new(
         base_url: &str,
@@ -2292,13 +2485,19 @@ impl OpenAiClient {
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| AppError::known(format!("创建HTTP客户端失败: {e}")))?;
+        let thinking_fields = if disable_thinking {
+            build_thinking_fields(model, base_url)
+        } else {
+            serde_json::Map::new()
+        };
         Ok(Self {
             client,
             url,
             api_key: api_key.to_string(),
             model: model.to_string(),
             extended_params: extended_params.to_string(),
-            disable_thinking,
+            thinking_fields,
+            thinking_rejected: Arc::new(AtomicBool::new(false)),
             is_local,
             log_tx,
         })
@@ -2334,7 +2533,7 @@ impl OpenAiClient {
             presence_penalty: params.presence_penalty,
             stop: &params.stops,
         };
-        let mut object = match serde_json::to_value(&request)
+        let mut base_object = match serde_json::to_value(&request)
             .map_err(|e| AppError::known(format!("构造请求失败: {e}")))?
         {
             serde_json::Value::Object(map) => map,
@@ -2347,48 +2546,45 @@ impl OpenAiClient {
                 serde_json::from_str::<serde_json::Value>(&format!("{{{extra}}}"))
             {
                 for (key, value) in extra_map {
-                    object.insert(key, value);
+                    base_object.insert(key, value);
                 }
                 extra_parsed = true;
             }
         }
-        if self.disable_thinking {
-            object.insert("enable_thinking".to_string(), serde_json::Value::Bool(false));
-            match object
-                .entry("chat_template_kwargs".to_string())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-            {
-                serde_json::Value::Object(kwargs) => {
-                    kwargs.insert("enable_thinking".to_string(), serde_json::Value::Bool(false));
-                }
-                other => {
-                    *other = serde_json::json!({ "enable_thinking": false });
-                }
+        // 组装单次请求体：按需合并关闭思考字段；扩展参数不是合法 JSON 时退回原始文本拼接。
+        let build_body = |object: &serde_json::Map<String, serde_json::Value>| {
+            let mut body = serde_json::to_string(&serde_json::Value::Object(object.clone()))
+                .map_err(|e| AppError::known(format!("构造请求失败: {e}")))?;
+            if !extra_parsed && body.ends_with('}') {
+                body.pop();
+                body.push(',');
+                body.push_str(extra);
+                body.push('}');
             }
-        }
-        let mut body = serde_json::to_string(&serde_json::Value::Object(object))
-            .map_err(|e| AppError::known(format!("构造请求失败: {e}")))?;
-        // 扩展参数不是合法 JSON 时，退回原始文本拼接，保持与旧版一致的行为。
-        if !extra_parsed && body.ends_with('}') {
-            body.pop();
-            body.push(',');
-            body.push_str(extra);
-            body.push('}');
-        }
+            Ok::<String, AppError>(body)
+        };
+        let mut apply_thinking = !self.thinking_fields.is_empty()
+            && !self.thinking_rejected.load(Ordering::SeqCst);
 
         // 与参考项目一致：最多重试 3 次（共 4 次尝试），按错误类型决定退避时间，
         // 授权错误不重试；本地模型快速重试。
         const MAX_RETRY: usize = 3;
-        let mut last_error = String::new();
-        for attempt in 0..=MAX_RETRY {
+        let mut last_error: String;
+        let mut attempt = 0usize;
+        loop {
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled("按下暂停按钮".to_string()));
             }
+            let mut object = base_object.clone();
+            if apply_thinking {
+                merge_thinking_fields(&mut object, &self.thinking_fields);
+            }
+            let body = build_body(&object)?;
             let mut builder = self
                 .client
                 .post(&self.url)
                 .header("Content-Type", "application/json")
-                .body(body.clone());
+                .body(body);
             if !self.api_key.is_empty() {
                 builder = builder.header("Authorization", format!("Bearer {}", self.api_key));
             }
@@ -2422,6 +2618,7 @@ impl OpenAiClient {
                         return Err(AppError::known(last_error));
                     }
                     sleep_cancellable(cancel, retry_backoff(attempt, kind, self.is_local)).await?;
+                    attempt += 1;
                     continue;
                 }
             };
@@ -2449,6 +2646,7 @@ impl OpenAiClient {
                         retry_backoff(attempt, ErrorKind::Timeout, self.is_local),
                     )
                     .await?;
+                    attempt += 1;
                     continue;
                 }
             };
@@ -2456,11 +2654,11 @@ impl OpenAiClient {
             if status.is_success() {
                 match serde_json::from_str::<serde_json::Value>(&json_result) {
                     Ok(value) => {
-                        let content = value["choices"][0]["message"]["content"]
+                        // 即使服务端忽略了关闭思考参数，也剥离译文里可能残留的 <think> 块。
+                        let raw_content = value["choices"][0]["message"]["content"]
                             .as_str()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
+                            .unwrap_or("");
+                        let content = strip_think_blocks(raw_content).trim().to_string();
                         return Ok(content);
                     }
                     Err(_) => {
@@ -2475,6 +2673,7 @@ impl OpenAiClient {
                             retry_backoff(attempt, ErrorKind::Other, self.is_local),
                         )
                         .await?;
+                        attempt += 1;
                         continue;
                     }
                 }
@@ -2492,6 +2691,19 @@ impl OpenAiClient {
             ))
             .await;
             let code = status.as_u16();
+            // 服务端 400 且疑似拒绝注入的思考参数：移除参数后立即重试（不消耗重试次数），
+            // 并记住该服务不接受这些字段，后续请求不再发送。
+            if apply_thinking
+                && is_thinking_param_rejection(code, &body_text, &self.thinking_fields)
+            {
+                apply_thinking = false;
+                self.thinking_rejected.store(true, Ordering::SeqCst);
+                self.log_line(&format!(
+                    "服务端不支持关闭思考参数，已自动移除并重试（HTTP {code}）"
+                ))
+                .await;
+                continue;
+            }
             let kind = classify_status(code, &body_text);
             let hint = status_hint(code);
             if kind == ErrorKind::Auth {
@@ -2510,8 +2722,8 @@ impl OpenAiClient {
                 return Err(AppError::known(last_error));
             }
             sleep_cancellable(cancel, retry_backoff(attempt, kind, self.is_local)).await?;
+            attempt += 1;
         }
-        Err(AppError::known(last_error))
     }
 
     async fn log_line(&self, message: &str) {
@@ -2733,5 +2945,134 @@ mod tests {
     fn format_numbered_input_adds_sequential_numbers() {
         let values = vec!["Hello".to_string(), "World".to_string()];
         assert_eq!(format_numbered_input(&values), "1. Hello\n2. World");
+    }
+
+    #[test]
+    fn build_thinking_fields_matches_vendor_rules() {
+        // Qwen 云端 → enable_thinking=false
+        let f = build_thinking_fields("qwen3-8b", "https://api.example.com/v1");
+        assert_eq!(f.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(f.len(), 1);
+
+        // GLM / DeepSeek / Kimi / MiniMax 官方 → thinking.type=disabled
+        for (model, base) in [
+            ("glm-4.7", "https://open.bigmodel.cn/api/paas/v4"),
+            ("deepseek-v4-flash", "https://api.deepseek.com/v1"),
+            ("kimi-k2.6", "https://api.moonshot.cn/v1"),
+            ("minimax-m2", "https://api.minimax.chat/v1"),
+        ] {
+            let f = build_thinking_fields(model, base);
+            assert_eq!(
+                f.get("thinking"),
+                Some(&serde_json::json!({"type": "disabled"})),
+                "{model}"
+            );
+            assert_eq!(f.len(), 1, "{model}");
+        }
+
+        // 阿里云百炼网关统一用 enable_thinking
+        let f = build_thinking_fields(
+            "deepseek-v4-flash",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        );
+        assert_eq!(f.get("enable_thinking"), Some(&serde_json::json!(false)));
+
+        // 本地 / 自建服务 → chat_template_kwargs + reasoning_effort=none
+        let f = build_thinking_fields("qwen3-8b", "http://127.0.0.1:8000/v1");
+        assert_eq!(
+            f.get("chat_template_kwargs"),
+            Some(&serde_json::json!({"enable_thinking": false}))
+        );
+        assert_eq!(f.get("reasoning_effort"), Some(&serde_json::json!("none")));
+        assert!(f.get("enable_thinking").is_none());
+        // 局域网自建 llama.cpp 也按自建处理
+        let f = build_thinking_fields("hy-mt3-1.8b", "http://192.168.1.6:5000/v1");
+        assert_eq!(f.get("reasoning_effort"), Some(&serde_json::json!("none")));
+
+        // OpenRouter 聚合网关 → reasoning.enabled=false
+        let f = build_thinking_fields("qwen/qwen3-235b", "https://openrouter.ai/api/v1");
+        assert_eq!(
+            f.get("reasoning"),
+            Some(&serde_json::json!({"enabled": false}))
+        );
+
+        // 未知厂商不发送任何字段，避免严格服务端 400
+        assert!(build_thinking_fields("gpt-4o-mini", "https://api.openai.com/v1").is_empty());
+
+        // 强制思考模型跳过
+        assert!(build_thinking_fields("deepseek-reasoner", "https://api.deepseek.com/v1").is_empty());
+        assert!(build_thinking_fields("deepseek-r1", "https://api.deepseek.com/v1").is_empty());
+        assert!(build_thinking_fields("kimi-k2-thinking", "https://api.moonshot.cn/v1").is_empty());
+        assert!(
+            build_thinking_fields("glm-5.3", "https://open.bigmodel.cn/api/paas/v4").is_empty()
+        );
+    }
+
+    #[test]
+    fn merge_thinking_fields_keeps_existing_kwargs() {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "chat_template_kwargs".into(),
+            serde_json::json!({"foo": true}),
+        );
+        object.insert("top_k".into(), serde_json::json!(20));
+        let fields = build_thinking_fields("qwen3", "http://127.0.0.1:8000/v1");
+        merge_thinking_fields(&mut object, &fields);
+        assert_eq!(
+            object["chat_template_kwargs"],
+            serde_json::json!({"foo": true, "enable_thinking": false})
+        );
+        assert_eq!(object["reasoning_effort"], serde_json::json!("none"));
+        assert_eq!(object["top_k"], serde_json::json!(20));
+    }
+
+    #[test]
+    fn thinking_param_rejection_detects_400_unknown_fields() {
+        let fields = build_thinking_fields("qwen3", "http://127.0.0.1:8000/v1");
+        assert!(is_thinking_param_rejection(
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs"}}"#,
+            &fields
+        ));
+        assert!(is_thinking_param_rejection(
+            400,
+            r#"{"error":"unknown field reasoning_effort"}"#,
+            &fields
+        ));
+        assert!(!is_thinking_param_rejection(
+            400,
+            r#"{"error":"max_tokens is too large"}"#,
+            &fields
+        ));
+        assert!(!is_thinking_param_rejection(
+            500,
+            r#"{"error":"unknown param"}"#,
+            &fields
+        ));
+        let empty = serde_json::Map::new();
+        assert!(!is_thinking_param_rejection(
+            400,
+            r#"{"error":"unknown param"}"#,
+            &empty
+        ));
+    }
+
+    #[test]
+    fn strip_think_blocks_removes_reasoning() {
+        assert_eq!(
+            strip_think_blocks("<think>先想一想</think>\n\n你好"),
+            "\n\n你好"
+        );
+        assert_eq!(
+            strip_think_blocks("前缀<THINK>abc</THINK>后缀"),
+            "前缀后缀"
+        );
+        assert_eq!(strip_think_blocks("<think>未闭合的思考"), "");
+        assert_eq!(strip_think_blocks("只有闭合</think>译文"), "译文");
+        assert_eq!(
+            strip_think_blocks("<thinking>保留</thinking>"),
+            "<thinking>保留</thinking>"
+        );
+        assert_eq!(strip_think_blocks("正常译文"), "正常译文");
     }
 }

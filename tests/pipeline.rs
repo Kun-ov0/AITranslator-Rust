@@ -33,18 +33,30 @@ impl MockServer {
     }
 
     fn start_with_options(delay: Duration, fail_first: usize) -> Self {
-        Self::start_with_full_options(delay, fail_first, 0)
+        Self::start_with_full_options(delay, fail_first, 0, false, false)
     }
 
     /// 模拟模型漏行：输出行数达到 min_lines 时只返回一行译文。
     fn start_with_mismatch(min_lines: usize) -> Self {
-        Self::start_with_full_options(Duration::ZERO, 0, min_lines)
+        Self::start_with_full_options(Duration::ZERO, 0, min_lines, false, false)
+    }
+
+    /// 模拟严格服务端：请求体带有关闭思考字段时返回 400 未知参数错误。
+    fn start_rejecting_thinking() -> Self {
+        Self::start_with_full_options(Duration::ZERO, 0, 0, true, false)
+    }
+
+    /// 模拟忽略关闭思考参数、仍在 content 中输出 <think> 块的模型。
+    fn start_with_think() -> Self {
+        Self::start_with_full_options(Duration::ZERO, 0, 0, false, true)
     }
 
     fn start_with_full_options(
         delay: Duration,
         fail_first: usize,
         mismatch_min_lines: usize,
+        reject_thinking: bool,
+        wrap_think: bool,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().unwrap().port();
@@ -61,6 +73,10 @@ impl MockServer {
         let fail_first_thread = fail_first.clone();
         let mismatch_min_lines = Arc::new(mismatch_min_lines);
         let mismatch_thread = mismatch_min_lines.clone();
+        let reject_thinking = Arc::new(reject_thinking);
+        let reject_thread = reject_thinking.clone();
+        let wrap_think = Arc::new(wrap_think);
+        let wrap_thread = wrap_think.clone();
         thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -70,6 +86,8 @@ impl MockServer {
                         let max_in_flight = max_in_flight_thread.clone();
                         let fail_first = fail_first_thread.clone();
                         let mismatch_min_lines = mismatch_thread.clone();
+                        let reject_thinking = reject_thread.clone();
+                        let wrap_think = wrap_thread.clone();
                         thread::spawn(move || {
                             let _ = handle_connection(
                                 stream,
@@ -79,6 +97,8 @@ impl MockServer {
                                 &max_in_flight,
                                 &fail_first,
                                 &mismatch_min_lines,
+                                &reject_thinking,
+                                &wrap_think,
                             );
                         });
                     }
@@ -124,10 +144,20 @@ fn handle_connection(
     max_in_flight: &Arc<AtomicUsize>,
     fail_first: &Arc<AtomicUsize>,
     mismatch_min_lines: &Arc<usize>,
+    reject_thinking: &Arc<bool>,
+    wrap_think: &Arc<bool>,
 ) -> std::io::Result<()> {
     let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     max_in_flight.fetch_max(current, Ordering::SeqCst);
-    let result = handle_connection_inner(stream, requests, delay, fail_first, mismatch_min_lines);
+    let result = handle_connection_inner(
+        stream,
+        requests,
+        delay,
+        fail_first,
+        mismatch_min_lines,
+        reject_thinking,
+        wrap_think,
+    );
     in_flight.fetch_sub(1, Ordering::SeqCst);
     result
 }
@@ -138,6 +168,8 @@ fn handle_connection_inner(
     delay: Duration,
     fail_first: &Arc<AtomicUsize>,
     mismatch_min_lines: &Arc<usize>,
+    reject_thinking: &Arc<bool>,
+    wrap_think: &Arc<bool>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buffer = Vec::new();
@@ -189,10 +221,33 @@ fn handle_connection_inner(
         stream.write_all(response.as_bytes())?;
         return stream.flush();
     }
+    let has_thinking = [
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "enable_thinking",
+        "\"thinking\"",
+    ]
+    .iter()
+    .any(|k| body.contains(k));
+    if **reject_thinking && has_thinking {
+        let payload = r#"{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs"}}"#;
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(response.as_bytes())?;
+        return stream.flush();
+    }
     let content = translate_request(&body);
     let min_lines = **mismatch_min_lines;
     let content = if min_lines > 0 && content.lines().count() >= min_lines {
         content.lines().next().unwrap_or("").to_string()
+    } else {
+        content
+    };
+    let content = if **wrap_think {
+        format!("<think>先分析一下原文</think>\n{content}")
     } else {
         content
     };
@@ -604,7 +659,8 @@ fn run_txt_task(
 
 #[test]
 fn disable_thinking_injects_flags_and_merges_extended_params() {
-    // 开启开关：注入 enable_thinking=false，并保留扩展参数里已有的 chat_template_kwargs 键
+    // 开启开关：mock 地址为本地回环，按自建服务注入 chat_template_kwargs + reasoning_effort，
+    // 并保留扩展参数里已有的 chat_template_kwargs 键。
     let paths = make_base();
     let server = MockServer::start();
     let (outcome, logs) = run_txt_task(
@@ -619,12 +675,13 @@ fn disable_thinking_injects_flags_and_merges_extended_params() {
     assert!(!requests.is_empty());
     for raw in requests {
         let body: serde_json::Value = serde_json::from_str(&raw).expect("请求体应为合法 JSON");
-        assert_eq!(body["enable_thinking"], serde_json::json!(false));
         assert_eq!(
             body["chat_template_kwargs"]["enable_thinking"],
             serde_json::json!(false)
         );
         assert_eq!(body["chat_template_kwargs"]["foo"], serde_json::json!(true));
+        assert_eq!(body["reasoning_effort"], serde_json::json!("none"));
+        assert!(body.get("enable_thinking").is_none());
         assert_eq!(body["top_k"], serde_json::json!(20));
     }
     let _ = fs::remove_dir_all(paths.base());
@@ -640,8 +697,49 @@ fn disable_thinking_injects_flags_and_merges_extended_params() {
         let body: serde_json::Value = serde_json::from_str(&raw).expect("请求体应为合法 JSON");
         assert!(body.get("enable_thinking").is_none());
         assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["top_k"], serde_json::json!(20));
     }
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn thinking_params_are_stripped_when_server_rejects_them() {
+    // 严格服务端对思考参数返回 400：客户端应移除参数后立即重试，并记住不再发送
+    let paths = make_base();
+    let server = MockServer::start_rejecting_thinking();
+    let (outcome, logs) = run_txt_task(&paths, &server, "thinkreject", r#""top_k": 20"#, true);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+    let requests = server.requests();
+    assert!(requests.len() >= 2, "应先携带思考参数被拒，再降级重试");
+    let first: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(first["reasoning_effort"], serde_json::json!("none"));
+    assert!(first.get("chat_template_kwargs").is_some());
+    for raw in &requests[1..] {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert_eq!(body["top_k"], serde_json::json!(20));
+    }
+    assert!(
+        logs.iter().any(|line| line.contains("自动移除")),
+        "日志:\n{}",
+        logs.join("\n")
+    );
+    let _ = fs::remove_dir_all(paths.base());
+}
+
+#[test]
+fn think_blocks_are_stripped_from_model_output() {
+    // 模型忽略关闭思考参数，仍在 content 中输出 <think> 块时，应剥离后再写入译文
+    let paths = make_base();
+    let server = MockServer::start_with_think();
+    let (outcome, logs) = run_txt_task(&paths, &server, "thinkstrip", "", false);
+    assert_eq!(outcome, TaskOutcome::Completed, "日志:\n{}", logs.join("\n"));
+    let merged =
+        ai_translator::persist::load_txt(&paths.merged_file("thinkstrip", "story.txt")).unwrap();
+    assert_eq!(merged, vec!["你好".to_string()]);
     let _ = fs::remove_dir_all(paths.base());
 }
 

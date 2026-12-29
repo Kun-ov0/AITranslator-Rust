@@ -102,7 +102,7 @@ impl AppRoot {
                             div()
                                 .text_size(theme.typography.xs.size)
                                 .text_color(theme.colors.muted_foreground)
-                                .child("翻译请求附带 enable_thinking=false（含 chat_template_kwargs），适用于 Qwen3 等支持关闭思考的模型"),
+                                .child("按模型与接口自动选择关闭思考参数（Qwen、GLM、DeepSeek、Kimi、本地自建等）；服务端不支持时自动移除降级，并剥离译文中的 <think> 块"),
                         ),
                 )
                 .child(
