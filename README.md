@@ -8,13 +8,13 @@
 4. txt文本文件
 
 #### Rust + GPUI 版本
-仓库根目录是使用 Rust + GPUI（gpuicn 组件库）移植的桌面版本，原 WPF 版本保留在 `AITranslator/` 目录中。
+本项目是使用 Rust + GPUI（gpuicn 组件库）移植的桌面版本，原 WPF 版本已从仓库中移除。
 
 - 环境：nightly Rust（`rust-toolchain.toml` 已固定工具链）与 Windows MSVC 构建工具。
 - 构建运行：在仓库根目录执行 `cargo run --release`（调试构建使用 `cargo run`）。
 - 数据目录：首次运行会在可执行文件所在目录释放内置的 `模板/` 与 `加载器/` 配置，任务数据保存在 `翻译数据/`，基础配置保存在 `Config.json`；可用环境变量 `AI_TRANSLATOR_HOME` 指定其他数据目录。
 - 本地模型：通过 `llama-server` 子进程运行 GGUF 模型，请将 `llama-server(.exe)` 放入可执行文件目录或加入 `PATH`，然后在「模型与接口」页选择模型并加载；也可以切换到 OpenAI 兼容接口连接已有服务。
-- 与 WPF 原版的差异：不执行 C# 脚本（内置解析随附的清理与校验规则），不包含邮件通知与自动更新检查。
+- 与旧版 WPF 实现的差异：不执行 C# 脚本（内置解析随附的清理与校验规则），不包含邮件通知与自动更新检查。
 
 #### 使用说明
 1.  打开此软件
@@ -35,14 +35,17 @@
 
 #### 开源声明
 项目使用到了以下开源库
-- [LLamaSharp](https://github.com/SciSharp/LLamaSharp)
-- [CommunityToolkit](https://github.com/CommunityToolkit/dotnet)
-- [Microsoft.Xaml.Behaviors.Wpf](https://github.com/Microsoft/XamlBehaviorsWpf)
-- [roslyn](https://github.com/dotnet/roslyn)
-- [Newtonsoft.Json](https://github.com/JamesNK/Newtonsoft.Json)
-- [CsvHelper](https://github.com/JoshClose/CsvHelper)
-- [H.NotifyIcon](https://github.com/HavenDV/H.NotifyIcon)
-- [CalcBinding](https://github.com/Alex141/CalcBinding)
+- [gpui / gpui-pre](https://github.com/zed-industries/zed)（GPUI 框架）
+- [gpuicn](https://crates.io/crates/gpuicn)（GPUI 组件库）
+- [gpui-kit](https://crates.io/crates/gpui-kit)
+- [gpui-icons](https://crates.io/crates/gpui-icons)（Lucide 图标）
+- [reqwest](https://github.com/seanmonstar/reqwest)
+- [tokio](https://github.com/tokio-rs/tokio)
+- [serde](https://github.com/serde-rs/serde) / [serde_json](https://github.com/serde-rs/json)
+- [regex](https://github.com/rust-lang/regex)
+- [rfd](https://github.com/PolyMeilex/rfd)
+- [include_dir](https://github.com/Michael-F-Bryan/include_dir)
+- 界面字体：[MiSans](https://hyperos.mi.com/font)（小米）
 
 ## License
 本项目基于[GPL-3.0 License](LICENSE)发布，您如果基于此项目进行修改和分发，必须保持开源

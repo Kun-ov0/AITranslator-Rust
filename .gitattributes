@@ -1,0 +1,4 @@
+# GitHub 语言统计：仅统计 Rust 源码，确保仓库语言标识显示为 Rust
+# 模板与加载器目录下的 .csx 是 Rust 版运行期解析的规则数据，不参与语言识别
+* linguist-detectable=false
+*.rs linguist-detectable=true
