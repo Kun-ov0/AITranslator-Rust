@@ -12,7 +12,7 @@ impl AppRoot {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.log_scroll)
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .flex()
             .flex_col()
             .gap(theme.space(1.));
@@ -39,7 +39,7 @@ impl AppRoot {
 
         div()
             .size_full()
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .child(
                 div()
                     .size_full()

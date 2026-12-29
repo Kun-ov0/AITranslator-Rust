@@ -30,7 +30,6 @@ use gpuicn::button::{Button, ButtonSize, ButtonVariant};
 use gpuicn::input::{Input, InputState, Textarea, TextareaState};
 use gpuicn::menu::{Menu, MenuItem, MenuState};
 use gpuicn::select::{Select, SelectEvent, SelectItem, SelectState};
-use gpuicn::sidebar::{Sidebar, SidebarItem};
 use gpuicn::switch::Switch;
 use gpuicn::theme::{Appearance, ThemeMode, UiTheme};
 use gpuicn::toast::{Notice, ToastPlacement, ToastState};
@@ -79,6 +78,19 @@ impl Pane {
             Self::Templates => "翻译模板",
             Self::Logs => "运行日志",
             Self::Model => "模型与接口",
+            Self::Settings => "设置",
+        }
+    }
+
+    /// 窄导航栏使用的两字短标签。
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Self::Translate => "翻译",
+            Self::Completed => "完成",
+            Self::Manual => "手动",
+            Self::Templates => "模板",
+            Self::Logs => "日志",
+            Self::Model => "模型",
             Self::Settings => "设置",
         }
     }
@@ -1796,7 +1808,7 @@ impl AppRoot {
             .id("app.titlebar")
             .flex_shrink_0()
             .w_full()
-            .h(theme.space(8.5))
+            .h(theme.space(8.))
             .flex()
             .items_center()
             .border_b_1()
@@ -1812,7 +1824,7 @@ impl AppRoot {
                     .h_full()
                     .flex()
                     .items_center()
-                    .pl(theme.space(4.))
+                    .pl(theme.space(3.))
                     // Windows 下 GPUI 的 start_window_move 为空实现，交给系统标题栏拖拽区域处理
                     .window_control_area(gpui_kit::WindowControlArea::Drag);
                 #[cfg(not(target_os = "windows"))]
@@ -1826,6 +1838,7 @@ impl AppRoot {
             .child(div().pr(theme.space(2.)).child(controls))
     }
 
+    /// 竖版 56px 窄导航栏：图标 + 两字短标签，悬停显示完整名称与计数。
     fn render_sidebar(&self, cx: &mut Context<Self>, theme: &UiTheme) -> impl IntoElement {
         let dark = theme.mode == ThemeMode::Dark;
         let theme_tip = if dark {
@@ -1833,50 +1846,18 @@ impl AppRoot {
         } else {
             "切换到深色主题"
         };
-        let mut sidebar = Sidebar::new("app.sidebar", "主导航")
-            .footer(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme.space(1.))
-                    .child(with_tooltip(
-                        "tip.sidebar.theme",
-                        theme_tip,
-                        btn("sidebar.theme")
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::IconSm)
-                            .aria_label("切换主题")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                            .child(icon(
-                                if dark {
-                                    LucideIcon::Sun
-                                } else {
-                                    LucideIcon::Moon
-                                },
-                                4.,
-                                theme.colors.sidebar_foreground,
-                                theme,
-                            )),
-                    ))
-                    .child(with_tooltip(
-                        "tip.sidebar.about",
-                        "软件声明",
-                        btn("sidebar.about")
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::IconSm)
-                            .aria_label("软件声明")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = Some(DialogState::Statement);
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                LucideIcon::Info,
-                                4.,
-                                theme.colors.sidebar_foreground,
-                                theme,
-                            )),
-                    )),
-            );
+        let hover_bg = theme.colors.sidebar_accent;
+        let mut nav = div()
+            .id("app.sidebar.nav")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(theme.space(1.))
+            .px(theme.space(1.))
+            .pt(theme.space(2.))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
         for pane in Pane::ALL {
             let selected = self.pane == pane;
             let color = if selected {
@@ -1884,40 +1865,114 @@ impl AppRoot {
             } else {
                 theme.colors.sidebar_foreground
             };
-            let mut item = SidebarItem::new(format!("nav.{}", pane.title()), pane.title())
-                .selected(selected)
-                .icon(icon(pane.icon(), 4., color, theme))
-                .on_activate(cx.listener(move |this, _, window, cx| {
-                    this.pane = pane;
-                    if pane == Pane::Templates {
-                        this.refresh_templates(window, cx);
-                    }
-                    cx.notify();
-                }));
             let count = match pane {
                 Pane::Translate => Some(self.tasks.len()),
                 Pane::Completed => Some(self.completed.len()),
                 _ => None,
             };
-            if let Some(count) = count {
-                if count > 0 {
-                    item = item.label_suffix(
-                        div()
-                            .text_size(theme.typography.xs.size)
-                            .text_color(theme.colors.sidebar_muted_foreground())
-                            .child(count.to_string()),
-                    );
-                }
-            }
-            sidebar = sidebar.child(item);
+            let tip = match count {
+                Some(c) if c > 0 => format!("{}（{c}）", pane.title()),
+                _ => pane.title().to_string(),
+            };
+            let item = div()
+                .id(format!("nav.{}", pane.title()))
+                .w(theme.space(12.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(theme.space(1.))
+                .py(theme.space(1.5))
+                .rounded(theme.radius.md)
+                .cursor_pointer()
+                .bg(if selected {
+                    theme.colors.sidebar_accent
+                } else {
+                    theme.colors.sidebar
+                })
+                .text_color(color)
+                .hover(move |style| style.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pane = pane;
+                    if pane == Pane::Templates {
+                        this.refresh_templates(window, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(icon(pane.icon(), 4.5, color, theme))
+                .child(
+                    div()
+                        .text_size(theme.typography.xs.size)
+                        .line_height(theme.typography.xs.line_height)
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(pane.short_title()),
+                );
+            nav = nav.child(with_tooltip(
+                format!("tip.nav.{}", pane.title()),
+                tip,
+                item,
+            ));
         }
+
+        let footer = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(theme.space(1.))
+            .py(theme.space(2.))
+            .child(with_tooltip(
+                "tip.sidebar.theme",
+                theme_tip,
+                btn("sidebar.theme")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label("切换主题")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                    .child(icon(
+                        if dark {
+                            LucideIcon::Sun
+                        } else {
+                            LucideIcon::Moon
+                        },
+                        4.,
+                        theme.colors.sidebar_foreground,
+                        theme,
+                    )),
+            ))
+            .child(with_tooltip(
+                "tip.sidebar.about",
+                "软件声明",
+                btn("sidebar.about")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::IconSm)
+                    .aria_label("软件声明")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dialog = Some(DialogState::Statement);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        LucideIcon::Info,
+                        4.,
+                        theme.colors.sidebar_foreground,
+                        theme,
+                    )),
+            ));
+
         div()
-            .w(theme.space(34.))
+            .w(theme.space(14.))
             .h_full()
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .border_r_1()
             .border_color(theme.colors.sidebar_border)
-            .child(sidebar)
+            .bg(theme.colors.sidebar)
+            .child(nav)
+            .child(footer)
     }
 
     fn render_header(
@@ -1929,11 +1984,19 @@ impl AppRoot {
         let title = div()
             .font_family(theme.fonts.heading.clone())
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(theme.typography.xl.size)
-            .line_height(theme.typography.xl.line_height)
+            .text_size(theme.typography.lg.size)
+            .line_height(theme.typography.lg.line_height)
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
             .child(self.pane.title());
 
-        let mut actions = div().flex().items_center().gap(theme.space(2.));
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(theme.space(1.))
+            .flex_shrink_0();
         match self.pane {
             Pane::Translate => {
                 actions = actions
@@ -1981,12 +2044,22 @@ impl AppRoot {
                         })),
                 );
             }
-            Pane::Manual => {}
+            Pane::Manual => {
+                actions = actions.child(
+                    btn("manual.params")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("提示词与参数")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_manual_params_dialog(window, cx);
+                        })),
+                );
+            }
             Pane::Templates => {
                 actions = actions
                     .child(
                         div()
-                            .w(theme.space(56.))
+                            .w(theme.space(40.))
                             .child(Select::new(&self.template_select).placeholder("请选择").w_full()),
                     )
                     .child(
@@ -2021,7 +2094,7 @@ impl AppRoot {
                 actions = actions
                     .child(
                         div()
-                            .w(theme.space(48.))
+                            .w(theme.space(34.))
                             .child(Select::new(&self.comm_select).placeholder("请选择").w_full()),
                     )
                     .child(
@@ -2055,9 +2128,9 @@ impl AppRoot {
             .flex()
             .items_center()
             .justify_between()
-            .gap(theme.space(4.))
-            .px(theme.space(6.))
-            .h(theme.space(16.))
+            .gap(theme.space(1.5))
+            .px(theme.space(3.))
+            .h(theme.space(12.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.colors.border)

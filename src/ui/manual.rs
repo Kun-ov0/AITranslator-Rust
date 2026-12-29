@@ -14,7 +14,7 @@ impl AppRoot {
         let mut top = div()
             .flex()
             .items_center()
-            .gap(theme.space(3.))
+            .gap(theme.space(2.))
             .flex_wrap()
             .child(
                 div()
@@ -41,22 +41,12 @@ impl AppRoot {
                     })),
             );
         }
-        top = top.child(div().flex_1()).child(
-            btn("manual.params")
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Sm)
-                .label("提示词与参数")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_manual_params_dialog(window, cx);
-                })),
-        );
-
         let mut root = div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(theme.space(3.))
-            .p(theme.space(4.))
+            .gap(theme.space(2.5))
+            .p(theme.space(3.))
             .min_h_0()
             .child(top);
 
@@ -108,6 +98,7 @@ impl AppRoot {
         let mut actions = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap(theme.space(2.))
             .child(
                 btn("manual.translate")

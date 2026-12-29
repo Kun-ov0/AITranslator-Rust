@@ -81,12 +81,13 @@ fn main() {
         let mut theme = UiTheme::read(cx).clone();
         apply_misans_fonts(&mut theme);
         UiTheme::set(cx, theme);
+        // 竖版工作台：默认 480×760，最小 420×640
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(base_theme.space(250.), base_theme.space(168.)),
+            size(base_theme.space(120.), base_theme.space(190.)),
             cx,
         )));
-        options.window_min_size = Some(size(base_theme.space(200.), base_theme.space(120.)));
+        options.window_min_size = Some(size(base_theme.space(105.), base_theme.space(160.)));
         if let Some(titlebar) = options.titlebar.as_mut() {
             if titlebar.title.is_none() {
                 titlebar.title = Some("AI Translator".into());

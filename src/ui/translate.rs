@@ -17,14 +17,14 @@ impl AppRoot {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(theme.space(8.))
+                .p(theme.space(6.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap(theme.space(4.))
-                        .max_w(theme.space(120.))
+                        .max_w(theme.space(90.))
                         .text_center()
                         .child(
                             div()
@@ -81,10 +81,10 @@ impl AppRoot {
             .id("translate.list")
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .flex()
             .flex_col()
-            .gap(theme.space(3.));
+            .gap(theme.space(2.5));
 
         for task in &self.tasks {
             list = list.child(self.render_task_card(task, cx, theme));
@@ -112,29 +112,28 @@ impl AppRoot {
             TranslateType::Unknow => LucideIcon::File,
         };
 
-        // 顶部信息 + 操作
-        let mut header = div()
+        // 顶部信息（窄版布局下操作按钮单独放到底部一行）
+        let header = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(theme.space(3.))
+            .gap(theme.space(2.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(theme.space(2.5))
+                    .gap(theme.space(2.))
                     .min_w_0()
                     .flex_1()
                     .child(
                         div()
-                            .size(theme.space(9.))
+                            .size(theme.space(8.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(theme.radius.md)
                             .bg(theme.colors.muted)
                             .flex_shrink_0()
-                            .child(icon(type_icon, 4.5, theme.colors.muted_foreground, theme)),
+                            .child(icon(type_icon, 4., theme.colors.muted_foreground, theme)),
                     )
                     .child(
                         div()
@@ -261,8 +260,6 @@ impl AppRoot {
             );
         }
 
-        header = header.child(actions);
-
         // 进度行
         let progress = task.config.progress.clamp(0.0, 100.0);
         let mut footer = div()
@@ -293,8 +290,8 @@ impl AppRoot {
         div()
             .flex()
             .flex_col()
-            .gap(theme.space(3.))
-            .p(theme.space(4.))
+            .gap(theme.space(2.5))
+            .p(theme.space(3.))
             .bg(theme.colors.card)
             .text_color(theme.colors.card_foreground)
             .border_1()
@@ -306,6 +303,7 @@ impl AppRoot {
             .rounded(theme.radius.lg)
             .child(header)
             .child(footer)
+            .child(div().flex().justify_end().child(actions))
     }
 }
 

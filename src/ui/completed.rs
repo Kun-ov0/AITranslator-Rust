@@ -15,7 +15,7 @@ impl AppRoot {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(theme.space(8.))
+                .p(theme.space(6.))
                 .child(
                     div()
                         .flex()
@@ -46,10 +46,10 @@ impl AppRoot {
             .id("completed.list")
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .flex()
             .flex_col()
-            .gap(theme.space(3.));
+            .gap(theme.space(2.5));
 
         for task in &self.completed {
             let dic = task.dic_name.clone();
@@ -65,8 +65,8 @@ impl AppRoot {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(theme.space(3.))
-                    .p(theme.space(4.))
+                    .gap(theme.space(2.))
+                    .p(theme.space(3.))
                     .bg(theme.colors.card)
                     .text_color(theme.colors.card_foreground)
                     .border_1()
@@ -76,19 +76,19 @@ impl AppRoot {
                         div()
                             .flex()
                             .items_center()
-                            .gap(theme.space(2.5))
+                            .gap(theme.space(2.))
                             .min_w_0()
                             .flex_1()
                             .child(
                                 div()
-                                    .size(theme.space(9.))
+                                    .size(theme.space(8.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded(theme.radius.md)
                                     .bg(theme.colors.muted)
                                     .flex_shrink_0()
-                                    .child(icon(type_icon, 4.5, theme.colors.muted_foreground, theme)),
+                                    .child(icon(type_icon, 4., theme.colors.muted_foreground, theme)),
                             )
                             .child(
                                 div()
@@ -131,18 +131,26 @@ impl AppRoot {
                         div()
                             .flex()
                             .items_center()
-                            .gap(theme.space(2.))
+                            .gap(theme.space(1.))
                             .flex_shrink_0()
-                            .child(
+                            .child(with_tooltip(
+                                format!("tip.completed.open.{}", dic),
+                                "打开文件夹",
                                 btn(format!("completed.open.{}", dic))
-                                    .variant(ButtonVariant::Outline)
-                                    .size(ButtonSize::Sm)
-                                    .label("打开文件夹")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::IconSm)
+                                    .aria_label("打开文件夹")
                                     .on_click(cx.listener({
                                         let dic = dic.clone();
                                         move |this, _, _, cx| this.open_task_folder(&dic, cx)
-                                    })),
-                            )
+                                    }))
+                                    .child(icon(
+                                        LucideIcon::FolderOpen,
+                                        4.,
+                                        theme.colors.foreground,
+                                        theme,
+                                    )),
+                            ))
                             .child(with_tooltip(
                                 format!("tip.completed.delete.{}", dic),
                                 "删除任务",

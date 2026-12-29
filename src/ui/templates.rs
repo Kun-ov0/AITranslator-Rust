@@ -11,8 +11,8 @@ impl AppRoot {
             div()
                 .flex()
                 .flex_col()
-                .gap(theme.space(3.))
-                .p(theme.space(4.))
+                .gap(theme.space(2.5))
+                .p(theme.space(3.))
                 .bg(theme.colors.card)
                 .text_color(theme.colors.card_foreground)
                 .border_1()
@@ -37,27 +37,24 @@ impl AppRoot {
                 )
         };
 
+        // 窄版布局：标签与说明在上、选择器占满整行
         let select_row = |label: &'static str, select: &Entity<SelectState>, hint: &'static str| {
             div()
                 .flex()
-                .items_center()
-                .gap(theme.space(4.))
+                .flex_col()
+                .gap(theme.space(1.))
+                .child(label)
                 .child(
                     div()
-                        .w(theme.space(36.))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space(0.5))
-                        .child(label)
-                        .child(
-                            div()
-                                .text_size(theme.typography.xs.size)
-                                .text_color(theme.colors.muted_foreground)
-                                .child(hint),
-                        ),
+                        .text_size(theme.typography.xs.size)
+                        .text_color(theme.colors.muted_foreground)
+                        .child(hint),
                 )
-                .child(div().flex_1().min_w_0().child(Select::new(select).placeholder("请选择").w_full()))
+                .child(
+                    div()
+                        .pt(theme.space(0.5))
+                        .child(Select::new(select).placeholder("请选择").w_full()),
+                )
         };
 
         let basic = card(
@@ -67,16 +64,25 @@ impl AppRoot {
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap(theme.space(4.))
+                .flex_col()
+                .gap(theme.space(1.))
                 .child(
                     div()
-                        .w(theme.space(36.))
-                        .flex_shrink_0()
-                        .text_color(theme.colors.muted_foreground)
-                        .child("上下文记忆条数"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.space(3.))
+                        .child(
+                            div()
+                                .text_color(theme.colors.muted_foreground)
+                                .child("上下文记忆条数"),
+                        )
+                        .child(
+                            div()
+                                .w(theme.space(24.))
+                                .child(Input::new(&self.template_history_input)),
+                        ),
                 )
-                .child(div().w(theme.space(28.)).child(Input::new(&self.template_history_input)))
                 .child(
                     div()
                         .text_size(theme.typography.xs.size)
@@ -92,21 +98,14 @@ impl AppRoot {
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap(theme.space(4.))
+                .flex_col()
+                .gap(theme.space(1.5))
                 .child(
                     div()
-                        .w(theme.space(36.))
-                        .flex_shrink_0()
                         .text_color(theme.colors.muted_foreground)
                         .child("模板文件夹"),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Select::new(&self.template_dic_select).placeholder("请选择").w_full()),
-                ),
+                .child(Select::new(&self.template_dic_select).placeholder("请选择").w_full()),
         )
         .child(select_row(
             "提示词",
@@ -148,12 +147,14 @@ impl AppRoot {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(theme.space(4.))
+                    .gap(theme.space(2.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(theme.space(1.))
+                            .min_w_0()
+                            .flex_1()
                             .child(div().font_weight(FontWeight::MEDIUM).child(title))
                             .child(
                                 div()
@@ -185,16 +186,16 @@ impl AppRoot {
             .id("templates.scroll")
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .flex()
             .flex_col()
-            .gap(theme.space(4.));
+            .gap(theme.space(3.));
 
         if !has_config {
             root = root.child(
                 div()
-                    .px(theme.space(4.))
-                    .py(theme.space(3.))
+                    .px(theme.space(3.))
+                    .py(theme.space(2.5))
                     .rounded(theme.radius.md)
                     .bg(theme.colors.warning.opacity(0.12))
                     .text_color(theme.colors.warning)

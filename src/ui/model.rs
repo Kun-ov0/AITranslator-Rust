@@ -72,28 +72,34 @@ impl AppRoot {
         cx: &mut Context<Self>,
         theme: &UiTheme,
     ) -> impl IntoElement {
-        let field_label = |label: &'static str, hint: &'static str| {
+        // 窄版布局：标签与说明在上，控件在下
+        let field = |label: &'static str, hint: &'static str, control: AnyElement| {
             div()
-                .w(theme.space(36.))
-                .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(theme.space(0.5))
-                .child(label)
+                .gap(theme.space(1.5))
                 .child(
                     div()
-                        .text_size(theme.typography.xs.size)
-                        .text_color(theme.colors.muted_foreground)
-                        .child(hint),
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(0.5))
+                        .child(label)
+                        .child(
+                            div()
+                                .text_size(theme.typography.xs.size)
+                                .text_color(theme.colors.muted_foreground)
+                                .child(hint),
+                        ),
                 )
+                .child(control)
         };
 
         let card = |title: &'static str, desc: &'static str| {
             div()
                 .flex()
                 .flex_col()
-                .gap(theme.space(3.))
-                .p(theme.space(4.))
+                .gap(theme.space(2.5))
+                .p(theme.space(3.))
                 .bg(theme.colors.card)
                 .text_color(theme.colors.card_foreground)
                 .border_1()
@@ -118,53 +124,60 @@ impl AppRoot {
                 )
         };
 
-        // 接口类型切换
+        // 接口类型切换（窄版布局：标签在上，按钮可换行）
         let mode_row = div()
             .flex()
-            .items_center()
-            .gap(theme.space(3.))
+            .flex_col()
+            .gap(theme.space(1.5))
             .child(
                 div()
                     .text_color(theme.colors.muted_foreground)
                     .child("接口类型"),
             )
             .child(
-                btn("comm.mode.llama")
-                    .variant(if self.comm_form.communicator_type == CommunicatorType::Llama {
-                        ButtonVariant::Default
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .size(ButtonSize::Sm)
-                    .label("本地模型 (GGUF)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.comm_form.communicator_type = CommunicatorType::Llama;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                btn("comm.mode.openai")
-                    .variant(if self.comm_form.communicator_type == CommunicatorType::OpenAI {
-                        ButtonVariant::Default
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .size(ButtonSize::Sm)
-                    .label("OpenAI 兼容接口")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.comm_form.communicator_type = CommunicatorType::OpenAI;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(theme.space(2.))
+                    .child(
+                        btn("comm.mode.llama")
+                            .variant(if self.comm_form.communicator_type == CommunicatorType::Llama {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .size(ButtonSize::Sm)
+                            .label("本地模型 (GGUF)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.comm_form.communicator_type = CommunicatorType::Llama;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        btn("comm.mode.openai")
+                            .variant(if self.comm_form.communicator_type == CommunicatorType::OpenAI {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .size(ButtonSize::Sm)
+                            .label("OpenAI 兼容接口")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.comm_form.communicator_type = CommunicatorType::OpenAI;
+                                cx.notify();
+                            })),
+                    ),
             );
 
         let mut content = div()
             .id("model.scroll")
             .size_full()
             .overflow_y_scroll()
-            .p(theme.space(4.))
+            .p(theme.space(3.))
             .flex()
             .flex_col()
-            .gap(theme.space(4.))
+            .gap(theme.space(3.))
             .child(mode_row);
 
         match self.comm_form.communicator_type {
@@ -173,12 +186,13 @@ impl AppRoot {
                     "本地模型",
                     "通过 llama-server 子进程运行 GGUF 模型，自动使用模型自带的对话模板。",
                 )
-                .child(
+                .child(field(
+                    "模型路径",
+                    "选择本地 .gguf 模型文件",
                     div()
                         .flex()
                         .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("模型路径", "选择本地 .gguf 模型文件"))
+                        .gap(theme.space(2.))
                         .child(
                             div()
                                 .flex_1()
@@ -188,6 +202,7 @@ impl AppRoot {
                         .child(
                             btn("model.browse")
                                 .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
                                 .label("浏览")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(path) = rfd::FileDialog::new()
@@ -203,29 +218,38 @@ impl AppRoot {
                                         cx.notify();
                                     }
                                 })),
-                        ),
-                )
-                .child(
+                        )
+                        .into_any_element(),
+                ))
+                .child(field(
+                    "上下文长度",
+                    "ContextSize，默认 2048",
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("上下文长度", "ContextSize，默认 2048"))
-                        .child(div().w(theme.space(28.)).child(Input::new(&self.comm_inputs.context_size)))
-                        .child(field_label("GPU 层数", "-1 表示全部卸载到 GPU"))
-                        .child(div().w(theme.space(28.)).child(Input::new(&self.comm_inputs.gpu_layers))),
-                )
+                        .w(theme.space(28.))
+                        .child(Input::new(&self.comm_inputs.context_size))
+                        .into_any_element(),
+                ))
+                .child(field(
+                    "GPU 层数",
+                    "-1 表示全部卸载到 GPU",
+                    div()
+                        .w(theme.space(28.))
+                        .child(Input::new(&self.comm_inputs.gpu_layers))
+                        .into_any_element(),
+                ))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(theme.space(4.))
+                        .gap(theme.space(3.))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(theme.space(1.))
+                                .min_w_0()
+                                .flex_1()
                                 .child("启动时自动加载模型")
                                 .child(
                                     div()
@@ -249,12 +273,14 @@ impl AppRoot {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(theme.space(4.))
+                        .gap(theme.space(3.))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(theme.space(1.))
+                                .min_w_0()
+                                .flex_1()
                                 .child("Flash Attention")
                                 .child(
                                     div()
@@ -342,58 +368,26 @@ impl AppRoot {
                     "OpenAI 兼容接口",
                     "调用 /chat/completions 接口，适用于 OpenAI、llama.cpp server、LM Studio 等服务。",
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("请求地址", "例如 http://127.0.0.1:5000/v1"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.comm_inputs.server_url)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("API 密钥", "本地服务可留空"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.comm_inputs.api_key)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("模型名称", "请求体中的 model 字段"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.comm_inputs.model)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.space(4.))
-                        .child(field_label("额外参数", "原样拼接到请求 JSON 中"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.comm_inputs.extended_params)),
-                        ),
-                );
+                .child(field(
+                    "请求地址",
+                    "例如 http://127.0.0.1:5000/v1",
+                    Input::new(&self.comm_inputs.server_url).into_any_element(),
+                ))
+                .child(field(
+                    "API 密钥",
+                    "本地服务可留空",
+                    Input::new(&self.comm_inputs.api_key).into_any_element(),
+                ))
+                .child(field(
+                    "模型名称",
+                    "请求体中的 model 字段",
+                    Input::new(&self.comm_inputs.model).into_any_element(),
+                ))
+                .child(field(
+                    "额外参数",
+                    "原样拼接到请求 JSON 中",
+                    Input::new(&self.comm_inputs.extended_params).into_any_element(),
+                ));
 
                 content = content.child(openai_card).child(
                     div()
@@ -415,7 +409,8 @@ impl AppRoot {
         let mut info = div()
             .flex()
             .items_center()
-            .gap(theme.space(3.))
+            .flex_wrap()
+            .gap(theme.space(2.))
             .child(
                 div()
                     .text_color(theme.colors.muted_foreground)
