@@ -385,3 +385,7 @@ FodyWeavers.xsd
 !/MiSans/MiSans/ttf/MiSans-Regular.ttf
 !/MiSans/MiSans/ttf/MiSans-Semibold.ttf
 !/MiSans/MiSans/ttf/MiSans-Bold.ttf
+
+# 本地测试用的 API 说明与测试数据，不纳入版本管理
+/测试api.md
+/Daily Lives of My Countryside v0.3.5.3 (PC) (Full).json

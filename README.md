@@ -8,7 +8,7 @@
 4. txt文本文件
 
 #### Rust + GPUI 版本
-本项目是使用 Rust + GPUI（gpuicn 组件库）移植的桌面版本，原 WPF 版本已从仓库中移除。
+本项目重构自原 WPF 版本 [AITranslator](https://github.com/jxq1997216/AITranslator)，使用 Rust + GPUI（gpuicn 组件库）实现，原 WPF 源码已从本仓库中移除。
 
 - 环境：nightly Rust（`rust-toolchain.toml` 已固定工具链）与 Windows MSVC 构建工具。
 - 构建运行：在仓库根目录执行 `cargo run --release`（调试构建使用 `cargo run`）。
