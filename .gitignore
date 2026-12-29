@@ -373,3 +373,15 @@ FodyWeavers.xsd
 /模板/
 /加载器/
 /参考项目/
+
+# MiSans 字体仅保留界面使用的三个字重，其余格式与系统残留忽略
+/MiSans/__MACOSX/
+/MiSans/MiSans/otf/
+/MiSans/MiSans/woff/
+/MiSans/MiSans/woff2/
+/MiSans/MiSans/可变字体/
+/MiSans/MiSans/.DS_Store
+/MiSans/MiSans/ttf/*
+!/MiSans/MiSans/ttf/MiSans-Regular.ttf
+!/MiSans/MiSans/ttf/MiSans-Semibold.ttf
+!/MiSans/MiSans/ttf/MiSans-Bold.ttf
